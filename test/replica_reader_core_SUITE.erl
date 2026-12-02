@@ -37,6 +37,7 @@ all() ->
         transfer_failed_status_map_retriable_resubmits,
         transfer_failed_pool_busy_retriable_resubmits,
         transfer_failed_stream_error_retriable_resubmits,
+        transfer_failed_precondition_failed_retriable_resubmits,
         transfer_failed_fatal_retries_no_gap,
         transfer_failed_attempt_counter_escalates_and_resets,
         fatal_failure_does_not_drain_subsequent,
@@ -67,6 +68,7 @@ all() ->
         recursive_rebalance_groups_to_kilo_group,
         rebalance_tick_defers_while_in_flight,
         group_upload_failed_retriable_retries,
+        group_upload_failed_precondition_failed_retries,
         group_upload_failed_fatal_abandons,
         %% Retention
         retention_complete_applies_edit,
@@ -364,6 +366,16 @@ transfer_failed_stream_error_retriable_resubmits(_Config) ->
     {S1, Ref, _} = rabbitmq_stream_s3_replica_reader_core:fragment_cut(meta(0, 100), S0),
     {_S2, Effects} = rabbitmq_stream_s3_replica_reader_core:transfer_failed(
         Ref, stream_error, S1
+    ),
+    ?assertMatch([{resubmit_transfer, Ref, _, _, _, 1}], Effects).
+
+transfer_failed_precondition_failed_retriable_resubmits(_Config) ->
+    %% A conditional write found an existing object at the key. The retry picks
+    %% a new UID, so it takes the fast path rather than stalling the pipeline.
+    {S0, _} = init_core(),
+    {S1, Ref, _} = rabbitmq_stream_s3_replica_reader_core:fragment_cut(meta(0, 100), S0),
+    {_S2, Effects} = rabbitmq_stream_s3_replica_reader_core:transfer_failed(
+        Ref, precondition_failed, S1
     ),
     ?assertMatch([{resubmit_transfer, Ref, _, _, _, 1}], Effects).
 
@@ -981,6 +993,22 @@ group_upload_failed_retriable_retries(_Config) ->
     %% layer's term for a 500 (the real shape).
     {_S2, Effects} = rabbitmq_stream_s3_replica_reader_core:group_upload_failed(
         internal_error, S1
+    ),
+    UploadGroups = [E || {upload_group, _, _, _, _, _} = E <- Effects],
+    ?assertMatch([_], UploadGroups).
+
+group_upload_failed_precondition_failed_retries(_Config) ->
+    Threshold = 4,
+    {S0, _} = init_core(#{rebalance_threshold => Threshold, persist_threshold => 100}),
+    S1 = lists:foldl(
+        fun(I, Acc) ->
+            cut_and_complete(Acc, I * 100, (I + 1) * 100, 1000 + I)
+        end,
+        S0,
+        lists:seq(0, Threshold - 1)
+    ),
+    {_S2, Effects} = rabbitmq_stream_s3_replica_reader_core:group_upload_failed(
+        precondition_failed, S1
     ),
     UploadGroups = [E || {upload_group, _, _, _, _, _} = E <- Effects],
     ?assertMatch([_], UploadGroups).

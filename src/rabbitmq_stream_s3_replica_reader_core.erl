@@ -916,6 +916,10 @@ is_retriable(pool_busy) ->
     true;
 is_retriable(pool_exhausted) ->
     true;
+%% A conditional write found an object at the key. Every upload attempt picks a
+%% new UID, so the retry writes to a different key.
+is_retriable(precondition_failed) ->
+    true;
 %% Any other reason (including a governor-wrapped {Class, Reason} from an
 %% unexpected upload-task crash) is fatal: the delayed-retry path keeps the
 %% fragment and retries it with a backoff, never dropping it.

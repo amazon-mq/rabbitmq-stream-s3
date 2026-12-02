@@ -170,7 +170,7 @@ If local retention deletes a segment between the drain (which read headers) and 
 
 ### Transfer failure
 
-Retriable errors (500, 503, timeout, connection errors, and similar transient failures): the core returns `{resubmit_transfer, ...}` and the fragment is retried immediately, staying in the in-flight queue.
+Retriable errors (500, 503, timeout, connection errors, and similar transient failures): the core returns `{resubmit_transfer, ...}` and the fragment is retried immediately, staying in the in-flight queue. A refused conditional write (`precondition_failed`, see [conditional writes](./operations.md#conditional-writes)) is also retriable, because every upload attempt picks a new UID and the retry writes to a different key.
 
 Non-transient errors (for example a 403, an unexpected status, or an upload-body crash): the fragment must never be abandoned. Dropping it would let the manifest advance `next_offset` over a range that is not durable in S3, after which local-tier cleanup (which keys off `next_offset`) would free the only remaining copy, producing a silent permanent hole in the stream (issue #206). The core instead returns `{resubmit_transfer_delayed, ...}`, keeping the fragment at its place in the queue, and the shell retries it after `upload_retry_delay_ms` (default 1000ms). The upload pipeline stalls at that offset until the fragment is durable. The only case in which the un-uploaded range is given up is when the backing local segment has been permanently deleted by stream retention (local-ahead detection above), which is a distinct mechanism from a transfer failure.
 

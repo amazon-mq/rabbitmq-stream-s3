@@ -145,10 +145,21 @@ put(Key, Data, Opts) ->
         ?LOG_INFO("Writing file ~p in : ~p", [Key, data_dir()]),
         FilePath = key_to_path(Key),
         ok = filelib:ensure_path(filename:dirname(FilePath)),
-        Result = file:write_file(FilePath, Data),
+        Result = write_result(file:write_file(FilePath, Data, write_modes())),
         ?LOG_INFO("Write result: ~p", [Result]),
         Result
     end).
+
+%% Mirrors `If-None-Match: *` in the AWS backend: an exclusive open fails with
+%% `eexist` when the file already exists.
+write_modes() ->
+    case rabbitmq_stream_s3_config:conditional_writes_enabled() of
+        true -> [exclusive];
+        false -> []
+    end.
+
+write_result({error, eexist}) -> {error, precondition_failed};
+write_result(Result) -> Result.
 
 -spec delete(key() | [key()], rabbitmq_stream_s3_api:request_opts()) ->
     ok | {error, any()}.
@@ -229,8 +240,10 @@ cancel_async(_Req, _State) ->
 stream_put(Key, _ContentLength, _Opts) ->
     FilePath = key_to_path(Key),
     ok = filelib:ensure_path(filename:dirname(FilePath)),
-    {ok, Fd} = file:open(FilePath, [write, raw, binary]),
-    {ok, {Fd, 0}}.
+    case write_result(file:open(FilePath, [write, raw, binary | write_modes()])) of
+        {ok, Fd} -> {ok, {Fd, 0}};
+        {error, _} = Err -> Err
+    end.
 
 -spec stream_data(async_state(), iodata()) -> async_state().
 stream_data({Fd, Crc0}, Data) ->
