@@ -309,6 +309,18 @@ end}.
 ]}.
 
 %%
+%% Conditional writes
+%%
+
+%% Whether uploads send `If-None-Match: *` so that the object store refuses to
+%% replace an existing object. Only enable this for a store that honours the
+%% header.
+
+{mapping, "stream_s3.conditional_writes.enabled", "rabbitmq_stream_s3.conditional_writes_enabled", [
+    {datatype, {enum, [true, false]}}
+]}.
+
+%%
 %% Server-side encryption (KMS)
 %%
 

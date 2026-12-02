@@ -259,6 +259,18 @@ stream_s3.verify_crc_on_read = false
 
 Osiris does not validate CRC when sending chunk data to consumers via `send_file` or the chunk iterator. The CRC in each chunk header is validated on the write path (when replicas accept chunks) and during `read_chunk/1`, but not on the streaming read paths used for consumer delivery. This setting adds validation on the remote read path where data has traversed an additional network hop (S3) beyond the original replication.
 
+### Conditional writes
+
+Every object the plugin uploads has a random 32-bit UID in its key, so two uploads at the same offset normally write to different keys. If they pick the same UID, the second upload replaces the first. With conditional writes enabled, every upload sends `If-None-Match: *` and the store refuses to replace an existing object. The plugin treats the refusal as a transient error and retries with a new UID.
+
+Conditional writes are off by default because support for the header varies between S3-compatible stores. Amazon S3, Cloudflare R2 and MinIO support it. Some stores ignore it without returning an error, which leaves the plugin unprotected without any visible sign, so confirm that the store honours the header before enabling this.
+
+```ini
+# Whether uploads refuse to replace an existing object.
+# Type: boolean. Default: false.
+stream_s3.conditional_writes.enabled = true
+```
+
 ### Server-side encryption
 
 The plugin sends an `x-amz-server-side-encryption: AES256` header on every PUT request. This is a no-op on default S3 buckets (S3 encrypts all objects with SSE-S3 automatically) but satisfies bucket policies or SCPs that deny uploads without an explicit encryption header.

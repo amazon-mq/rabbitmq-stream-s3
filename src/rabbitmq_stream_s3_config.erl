@@ -61,6 +61,7 @@ lives here. Callers use these functions instead of calling
     max_transfer_bytes_per_sec/0,
     max_transfer_burst_bytes/0,
     verify_crc_on_read/0,
+    conditional_writes_enabled/0,
     kms_key_id/0,
     kms_encryption_context/0
 ]).
@@ -408,6 +409,13 @@ max_transfer_burst_bytes() ->
 verify_crc_on_read() ->
     application:get_env(?APP, verify_crc_on_read, false).
 
+%% Whether uploads send `If-None-Match: *` so that the object store refuses to
+%% replace an existing object. Off by default because not every S3-compatible
+%% store supports the header, and some ignore it without returning an error.
+-spec conditional_writes_enabled() -> boolean().
+conditional_writes_enabled() ->
+    application:get_env(?APP, conditional_writes_enabled, false).
+
 -spec kms_key_id() -> binary() | undefined.
 kms_key_id() ->
     application:get_env(?APP, kms_key_id, undefined).
@@ -468,6 +476,7 @@ defaults_test_() ->
         ?_assertEqual(60_000, retention_task_timeout()),
         ?_assertEqual(5000, tick_timeout_milliseconds()),
         ?_assertEqual(false, verify_crc_on_read()),
+        ?_assertEqual(false, conditional_writes_enabled()),
         ?_assertEqual(undefined, kms_key_id()),
         ?_assertEqual(#{}, kms_encryption_context())
     ].

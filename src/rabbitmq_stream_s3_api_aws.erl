@@ -402,7 +402,7 @@ get_range_async(Key, Range, Opts) when is_binary(Key) andalso is_map(Opts) ->
 -doc "Uploads the given `Data` as an object at key `Key`".
 -spec put(key(), iodata(), request_opts()) -> ok | {error, any()}.
 put(Key, Data, Opts) when is_binary(Key) andalso is_map(Opts) ->
-    Headers0 = sse_headers(Key),
+    Headers0 = put_headers(Key),
     Headers =
         case Opts of
             #{crc32 := Checksum} ->
@@ -414,8 +414,7 @@ put(Key, Data, Opts) when is_binary(Key) andalso is_map(Opts) ->
         {ok, #{status := 200}} ->
             ok;
         {ok, #{status := _} = Other} ->
-            log_unexpected_status(?FUNCTION_NAME, Other, Key),
-            {error, Other};
+            put_error(?FUNCTION_NAME, Other, Key);
         {error, _} = Err ->
             Err
     end.
@@ -425,7 +424,7 @@ stream_put(Key, ContentLength, Opts0) when is_binary(Key) andalso is_map(Opts0) 
     Method = <<"PUT">>,
     Path = key_to_path(Key),
     EncodedLength = aws_chunked_encoded_length(ContentLength),
-    Headers0 = (sse_headers(Key))#{
+    Headers0 = (put_headers(Key))#{
         <<"content-length">> => integer_to_binary(EncodedLength),
         <<"content-encoding">> => <<"aws-chunked">>,
         <<"x-amz-decoded-content-length">> => integer_to_binary(ContentLength),
@@ -525,8 +524,7 @@ stream_finish(
         {ok, #{status := 200}} ->
             ok;
         {ok, #{status := _} = Other} ->
-            log_unexpected_status(?FUNCTION_NAME, Other),
-            {error, Other};
+            put_error(?FUNCTION_NAME, Other, undefined);
         {error, _} = Err ->
             normalize_transport_error(Err)
     after
@@ -1904,6 +1902,40 @@ delete_many_body(Keys) when is_list(Keys) ->
 key_to_path(Key) ->
     <<$/, (uri_string:quote(Key, "/"))/binary>>.
 
+%% Headers for every upload: server-side encryption and, when conditional
+%% writes are enabled, `If-None-Match: *`.
+-spec put_headers(key()) -> req_headers().
+put_headers(Key) ->
+    Headers = sse_headers(Key),
+    case rabbitmq_stream_s3_config:conditional_writes_enabled() of
+        true -> Headers#{<<"if-none-match">> => <<"*">>};
+        false -> Headers
+    end.
+
+%% Under `If-None-Match`, a 412 means that an object already exists at the key
+%% and a 409 means that a concurrent request on the same key won the race. The
+%% caller recovers from both by retrying with a new UID, so they share one
+%% reason. Without conditional writes, these statuses have other causes and are
+%% reported as unexpected.
+-spec put_error(atom(), map(), key() | undefined) -> {error, any()}.
+put_error(Function, #{status := Status} = Response, Key) when
+    Status =:= 412; Status =:= 409
+->
+    case rabbitmq_stream_s3_config:conditional_writes_enabled() of
+        true ->
+            ?LOG_INFO(
+                "~ts: S3 refused the conditional write with HTTP status ~b~ts",
+                [Function, Status, format_key_suffix(Key)]
+            ),
+            {error, precondition_failed};
+        false ->
+            log_unexpected_status(Function, Response, Key),
+            {error, Response}
+    end;
+put_error(Function, Response, Key) ->
+    log_unexpected_status(Function, Response, Key),
+    {error, Response}.
+
 %% Server-side encryption headers for PUT requests. Always requests SSE-S3
 %% (AES256) to satisfy bucket policies that deny uploads without an explicit
 %% encryption header. When a KMS key is configured, uses SSE-KMS instead and
@@ -2033,6 +2065,28 @@ note_request_finished() ->
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+put_headers_conditional_writes_test() ->
+    Key = <<"rabbitmq/stream/s1/data/x.fragment">>,
+    with_env([{conditional_writes_enabled, undefined}], fun() ->
+        ?assertNot(maps:is_key(<<"if-none-match">>, put_headers(Key)))
+    end),
+    with_env([{conditional_writes_enabled, true}], fun() ->
+        Headers = put_headers(Key),
+        ?assertEqual(<<"*">>, maps:get(<<"if-none-match">>, Headers)),
+        ?assert(maps:is_key(<<"x-amz-server-side-encryption">>, Headers))
+    end).
+
+put_error_test() ->
+    with_env([{conditional_writes_enabled, true}], fun() ->
+        ?assertEqual({error, precondition_failed}, put_error(put, #{status => 412}, undefined)),
+        ?assertEqual({error, precondition_failed}, put_error(put, #{status => 409}, undefined)),
+        ?assertEqual({error, #{status => 403}}, put_error(put, #{status => 403}, undefined))
+    end),
+    with_env([{conditional_writes_enabled, undefined}], fun() ->
+        ?assertEqual({error, #{status => 412}}, put_error(put, #{status => 412}, undefined)),
+        ?assertEqual({error, #{status => 409}}, put_error(put, #{status => 409}, undefined))
+    end).
 
 %% Without a KMS key, uploads ask for SSE-S3 and carry no encryption context.
 sse_headers_without_kms_key_test() ->

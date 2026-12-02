@@ -227,6 +227,25 @@ kick_the_tires(_Config) ->
         Stream2 = rabbitmq_stream_s3_api_aws:stream_data(Stream1, Chunk2),
         ok = rabbitmq_stream_s3_api_aws:stream_finish(Stream2, Crc),
         {ok, StreamData} = rabbitmq_stream_s3_api_aws:get(StreamKey, #{}),
+
+        %% Conditional writes refuse to replace an existing object on both
+        %% upload paths.
+        application:set_env(rabbitmq_stream_s3, conditional_writes_enabled, true),
+        try
+            {error, precondition_failed} =
+                rabbitmq_stream_s3_api_aws:put(K1, <<"Replaced">>, #{}),
+            {ok, <<"Hello, S3!">>} = rabbitmq_stream_s3_api_aws:get(K1, #{}),
+            {ok, Stream3} = rabbitmq_stream_s3_api_aws:stream_put(
+                StreamKey, byte_size(Chunk1), #{}
+            ),
+            Stream4 = rabbitmq_stream_s3_api_aws:stream_data(Stream3, Chunk1),
+            {error, precondition_failed} =
+                rabbitmq_stream_s3_api_aws:stream_finish(Stream4, erlang:crc32(Chunk1)),
+            {ok, StreamData} = rabbitmq_stream_s3_api_aws:get(StreamKey, #{})
+        after
+            application:unset_env(rabbitmq_stream_s3, conditional_writes_enabled)
+        end,
+
         ok = rabbitmq_stream_s3_api_aws:delete(StreamKey, #{}),
 
         ok = rabbitmq_stream_s3_api_aws:delete(K1, #{}),

@@ -19,6 +19,8 @@ all() ->
         delete_missing_key_is_idempotent,
         list_keys,
         stream_put,
+        conditional_put,
+        conditional_stream_put,
         check_bucket
     ].
 
@@ -98,6 +100,39 @@ stream_put(_Config) ->
     Crc = erlang:crc32(<<"hello world">>),
     ok = rabbitmq_stream_s3_api_fs:stream_finish(Stream2, Crc),
     ?assertEqual({ok, <<"hello world">>}, rabbitmq_stream_s3_api_fs:get(Key, #{})).
+
+conditional_put(_Config) ->
+    Key = <<"test/conditional_put.bin">>,
+    ok = rabbitmq_stream_s3_api_fs:put(Key, <<"first">>, #{}),
+    with_conditional_writes(fun() ->
+        ?assertEqual(
+            {error, precondition_failed},
+            rabbitmq_stream_s3_api_fs:put(Key, <<"second">>, #{})
+        ),
+        ?assertEqual({ok, <<"first">>}, rabbitmq_stream_s3_api_fs:get(Key, #{})),
+        ok = rabbitmq_stream_s3_api_fs:delete(Key, #{}),
+        ok = rabbitmq_stream_s3_api_fs:put(Key, <<"third">>, #{}),
+        ?assertEqual({ok, <<"third">>}, rabbitmq_stream_s3_api_fs:get(Key, #{}))
+    end).
+
+conditional_stream_put(_Config) ->
+    Key = <<"test/conditional_stream_put.bin">>,
+    ok = rabbitmq_stream_s3_api_fs:put(Key, <<"first">>, #{}),
+    with_conditional_writes(fun() ->
+        ?assertEqual(
+            {error, precondition_failed},
+            rabbitmq_stream_s3_api_fs:stream_put(Key, 6, #{})
+        ),
+        ?assertEqual({ok, <<"first">>}, rabbitmq_stream_s3_api_fs:get(Key, #{}))
+    end).
+
+with_conditional_writes(Fun) ->
+    application:set_env(rabbitmq_stream_s3, conditional_writes_enabled, true),
+    try
+        Fun()
+    after
+        application:unset_env(rabbitmq_stream_s3, conditional_writes_enabled)
+    end.
 
 check_bucket(_Config) ->
     %% The FS "bucket" is its data directory: accessible when it exists or can
