@@ -48,7 +48,10 @@ jobs:
       - name: make
         run: make -C ${{ github.workspace }}/rabbitmq-server/deps/rabbitmq_stream_s3
       - name: tests
-        run: make -C ${{ github.workspace }}/rabbitmq-server/deps/rabbitmq_stream_s3 EUNIT_OPTS=verbose tests
+        # Not `make tests`: its erlang.mk `proper` target runs every exported
+        # prop_*/0 outside Common Test, skipping the suite fixtures they need.
+        # The properties are already exercised by their CT suites.
+        run: make -C ${{ github.workspace }}/rabbitmq-server/deps/rabbitmq_stream_s3 EUNIT_OPTS=verbose ct eunit
       - name: maybe upload CT logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
