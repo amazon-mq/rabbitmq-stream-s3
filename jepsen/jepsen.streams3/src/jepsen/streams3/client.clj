@@ -13,8 +13,9 @@
   the publishingId from a per-key counter, and serialize the send call under a
   per-key lock. With a single writer to a stream that starts empty and sends
   issued in counter order, the broker-assigned offset equals the publishingId,
-  which is the offset we return. (PublishingId dedup also makes retries
-  idempotent.)
+  which is the offset we return. The producers are named, so the broker
+  deduplicates by publishingId and the messages the client re-publishes when it
+  recovers a producer are stored at most once.
 
   This equality holds only ABSENT a leader move: a leader move triggers producer
   recovery, after which the publishingId drifts from the true offset (a failed
@@ -25,8 +26,8 @@
   is still polled, just at two offsets). Under leader-move we therefore treat the
   kafka offset analyzers as non-authoritative and rely on the durability checker
   (checker.clj), which reads every stream end-to-end with a fresh Environment,
-  using only true consumer offsets, and asserts no acknowledged write is lost or
-  duplicated. See jepsen/README.md.
+  using only true consumer offsets, and asserts that no acknowledged write is
+  lost and that no write is stored twice. See jepsen/README.md.
 
   Consumers. Persistent per key for a client's life, reading from the
   beginning into a per-key buffer; never rebuilt on re-assign (rebuilding
@@ -89,6 +90,12 @@
 (def catchup-grace-ms 1000) ; if buffers stay empty (empty stream), give up after this
 
 (defn stream-name [k] (str "jepsen-" k))
+
+;; A named producer makes the broker deduplicate by publishingId: when the
+;; client recovers a producer it re-publishes its unconfirmed messages, and the
+;; broker drops those it already stored. Each stream has one producer, so the
+;; name only needs to be unique per stream.
+(defn- producer-name [k] (str "jepsen-producer-" k))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared, run-scoped state (never closed; the lein process exits at run end)
@@ -186,7 +193,10 @@
         (or (@shared-producers k)
             (do (ensure-stream! env k)
                 (let [p (with-retry
-                          #(-> env (.producerBuilder) (.stream (stream-name k)) (.build)))]
+                          #(-> env (.producerBuilder)
+                               (.name (producer-name k))
+                               (.stream (stream-name k))
+                               (.build)))]
                   (swap! shared-producers assoc k p)
                   p))))))
 

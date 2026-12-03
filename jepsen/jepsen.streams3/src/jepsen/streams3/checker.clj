@@ -67,8 +67,9 @@
   compares every acknowledged send in the history against an end-to-end read of
   each stream captured after the run (db/log-files -> client/authoritative-reads),
   which uses only true consumer offsets. It fails if any acknowledged value is
-  missing from its stream (lost) or appears more than once (duplicated) — the two
-  safety properties writer fencing must preserve."
+  missing from its stream (lost), or if any value the workload sent, acknowledged
+  or not, appears more than once (duplicated). Writer fencing must preserve the
+  first, and publisher deduplication the second."
   []
   (reify checker/Checker
     (check [_ _test history _opts]
@@ -79,8 +80,13 @@
                               vals    (map second pairs)
                               present (set vals)
                               lost    (sort (remove present vs))
+                              ;; Every workload value, acknowledged or not: the
+                              ;; producers are named, so the broker deduplicates
+                              ;; the messages a recovering producer re-publishes.
+                              ;; Negative values are written by the split-commit
+                              ;; nemesis, not by the workload.
                               dups    (->> vals frequencies
-                                           (keep (fn [[v c]] (when (> c 1) v)))
+                                           (keep (fn [[v c]] (when (and (> c 1) (not (neg? v))) v)))
                                            sort)
                               ;; Offsets each duplicated value sits at, so we can
                               ;; tell a real stream duplicate (distinct offsets)
@@ -95,7 +101,8 @@
                       (seq dups)   (assoc :duplicated dups :duplicate-offsets dup-offsets)))
             problems (cond-> []
                        (empty? reads) (conj :no-authoritative-reads)
-                       (seq errs)     (conj :acked-writes-lost-or-duplicated))]
+                       (some #(or (:not-read %) (:lost %)) errs) (conj :acked-writes-lost)
+                       (some :duplicated errs) (conj :writes-duplicated))]
         {:valid?      (empty? problems)
          :problems    problems
          :keys-sent   (count sent)
