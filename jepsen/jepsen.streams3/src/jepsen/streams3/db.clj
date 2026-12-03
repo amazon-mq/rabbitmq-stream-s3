@@ -17,7 +17,7 @@
     * static access_key_id/secret_key are configured, with the
       allow_static_credentials opt-in they require, so the IMDS/container
       credential paths are never used."
-  (:require [clojure.tools.logging :refer [info]]
+  (:require [clojure.tools.logging :refer [info warn]]
             [clojure.string :as str]
             [jepsen [control :as c]
                     [db :as db]
@@ -602,11 +602,15 @@
       ;; those (over SSH) and hand them to the read (which uses the Stream client
       ;; over a fresh Environment, no SSH context). The same committed offsets are
       ;; the replica-consistency checker's stale-floor oracle, so snapshot them.
+      ;; A failure here leaves the durability checker without reads, so log it
+      ;; rather than swallow it.
       (when (= node (first (:nodes test)))
-        (util/meh
+        (try
           (let [co (committed-offsets node)]
             (reset! committed-offsets-snapshot co)
-            (sc/capture-authoritative-reads! test co))))
+            (sc/capture-authoritative-reads! test co))
+          (catch Exception e
+            (warn e "authoritative read failed"))))
       ;; Broker logs + the S3 plugin's status output for post-mortem.
       (util/meh
         (rabbitmqctl node :stream_s3_status
