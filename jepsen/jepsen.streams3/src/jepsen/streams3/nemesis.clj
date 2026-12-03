@@ -21,6 +21,10 @@
                   restarts members in place on the same node set, this leaves a
                   member gone so an orphan is visible at the replica checker's
                   end-of-run snapshot
+    split-commit- give a stream's leader a Khepri majority but not a commit
+                  majority, write to it, then kill it so that a follower is
+                  elected: a manifest persisted past the commit offset leaves
+                  the remote tier ahead of the new leader's log
 
   Still stubbed (see bottom): force-trim (needs the bounded-durability
   checker)."
@@ -28,7 +32,9 @@
             [clojure.tools.logging :refer [info]]
             [jepsen [control :as c]
                     [nemesis :as nemesis]
-                    [generator :as gen]]
+                    [generator :as gen]
+                    [net :as net]
+                    [util :as util]]
             [jepsen.streams3.db :as db])
   (:import (java.net URI)
            (java.net.http HttpClient
@@ -169,6 +175,121 @@
       (assoc op :value :member-churned))
     (teardown! [this _test] this)))
 
+;; How long the split-commit nemesis waits for the isolated leader to upload and
+;; persist the records it cannot commit.
+(def ^:private split-commit-upload-wait-ms 30000)
+
+;; How long the split-commit nemesis lets Khepri and the stream coordinator
+;; elect leaders on the majority side after partitioning, before it writes.
+(def ^:private split-commit-settle-ms 10000)
+
+;; How long the split-commit nemesis waits for a follower to be elected after it
+;; kills the leader.
+(def ^:private split-commit-election-wait-ms 60000)
+
+(defn- await-upload-past-commit
+  "Polls `stream`'s offsets on its leader until the manifest covers offsets the
+  writer has not committed, or the wait expires. Returns the last observation;
+  a correct plugin never uploads past the commit offset, so it times out."
+  [test leader stream]
+  (let [deadline (+ (System/currentTimeMillis) split-commit-upload-wait-ms)]
+    (loop []
+      (let [obs (-> (c/on-nodes test [leader]
+                                (fn [_test node] (db/leader-offsets node stream)))
+                    (get leader))]
+        (if (or (> (:manifest-next obs) (inc (:committed obs)))
+                (> (System/currentTimeMillis) deadline))
+          obs
+          (do (Thread/sleep 1000) (recur)))))))
+
+(defn- await-new-leader
+  "Polls the topology on `node` until `stream` has a leader other than
+  `old-leader`, or the wait expires. Returns the leader last seen."
+  [test node stream old-leader]
+  (let [deadline (+ (System/currentTimeMillis) split-commit-election-wait-ms)]
+    (loop []
+      (let [leader (->> (get (c/on-nodes test [node]
+                                         (fn [_test n]
+                                           (doall (util/meh (db/stream-topology n)))))
+                             node)
+                        (filter #(= stream (:stream %)))
+                        first
+                        :leader)]
+        (if (or (and leader (not= leader old-leader))
+                (> (System/currentTimeMillis) deadline))
+          leader
+          (do (Thread/sleep 1000) (recur)))))))
+
+(defn- start-split-commit!
+  "Picks a stream with three members and splits the cluster so that its leader
+  keeps a Khepri majority (with the two non-members) while its followers are
+  cut off. The leader can then persist a manifest but cannot commit. Records
+  are written to it and its replica reader is restarted, so a plugin that
+  uploads uncommitted chunks moves the manifest past the commit offset. The
+  leader is then killed and the network healed, so one of the followers, which
+  only has the committed prefix, is elected."
+  [test victim]
+  (let [primary (first (:nodes test))
+        [topo committed] (get (c/on-nodes test [primary]
+                                          (fn [_test node]
+                                            [(doall (db/stream-topology node))
+                                             (db/committed-offsets node)]))
+                              primary)
+        ;; The stream with the most data: its followers have trimmed tiered
+        ;; segments, so data lost from the remote tier is not on any local log.
+        cands   (->> topo
+                     (filter #(= 2 (count (:replicas %))))
+                     (sort-by #(get committed
+                                    (parse-long (subs (:stream %) (count "jepsen-")))
+                                    -1)
+                              >))]
+    (if (empty? cands)
+      {:skipped "no stream with exactly three members"}
+      (let [{:keys [stream leader replicas]} (first cands)
+            majority (remove (set replicas) (:nodes test))]
+        (info "split-commit:" stream "leader" leader "followers" replicas)
+        (net/drop-all! test (nemesis/complete-grudge [majority replicas]))
+        (Thread/sleep split-commit-settle-ms)
+        ;; While commits are stalled the reader gets no offset notifications,
+        ;; so restart it: a reader that starts up reads whatever is written.
+        (c/on-nodes test [leader]
+                    (fn [_test node]
+                      (info "split-commit: wrote to"
+                            (str/trim (db/write-on-leader! node stream 64)))
+                      (Thread/sleep 1000)
+                      (db/restart-replica-reader! node stream)))
+        (let [obs (await-upload-past-commit test leader stream)]
+          (info "split-commit:" stream "on" leader obs)
+          (c/on-nodes test [leader] (fn [_test _node] (db/kill-broker!)))
+          (net/heal! (:net test) test)
+          (reset! victim leader)
+          (let [new-leader (await-new-leader test (first replicas) stream leader)]
+            (info "split-commit:" stream "new leader" new-leader)
+            {:stream stream :leader leader :followers replicas :offsets obs
+             :new-leader new-leader}))))))
+
+(defn split-commit-nemesis
+  "Separates a stream's commit majority from the Khepri majority (see
+  start-split-commit!). Needs streams with fewer members than nodes, which
+  --stream-cluster-size provides. The stop op restarts the killed leader."
+  []
+  (let [victim (atom nil)]
+    (reify nemesis/Nemesis
+      (setup! [this _test] this)
+      (invoke! [_ test op]
+        (assoc op :value
+               (case (:f op)
+                 :start-split-commit (start-split-commit! test victim)
+                 :stop-split-commit
+                 (do (net/heal! (:net test) test)
+                     (when-let [node @victim]
+                       (c/on-nodes test [node] db/start!)
+                       (reset! victim nil)
+                       {:restarted node})))))
+      (teardown! [this test]
+        (util/meh (net/heal! (:net test) test))
+        this))))
+
 (defn full-nemesis
   "Composes all nemeses; the generator decides which faults actually fire."
   []
@@ -177,6 +298,7 @@
       :stop-partition  :stop}        (nemesis/partition-random-halves)
      #{:start-s3-outage :stop-s3-outage
        :start-s3-latency :stop-s3-latency} (s3-nemesis)
+     #{:start-split-commit :stop-split-commit} (split-commit-nemesis)
      #{:trim-local}                  (trim-nemesis)
      #{:move-leaders}                (leader-move-nemesis)
      #{:churn-member}                (member-churn-nemesis)}))
@@ -188,7 +310,8 @@
 (def ^:private fault->events
   {"partition"  [:start-partition :stop-partition]
    "s3-outage"  [:start-s3-outage :stop-s3-outage]
-   "s3-latency" [:start-s3-latency :stop-s3-latency]})
+   "s3-latency" [:start-s3-latency :stop-s3-latency]
+   "split-commit" [:start-split-commit :stop-split-commit]})
 
 ;; Background single-shot control ops (not start/stop faults): a leader move and
 ;; a member churn. Each, when selected, runs steadily throughout the test —
