@@ -1229,8 +1229,8 @@ maybe_evaluate_retention(
     #manifest{first_offset = ManifestFirstOffset, next_offset = ManifestNextOffset},
     #state{cfg = Cfg} = State
 ) when ManifestNextOffset > 0 ->
-    #cfg{stream = StreamId, dir = Dir, shared = Shared, counter = Cnt} = Cfg,
-    Spec = [{'fun', rabbitmq_stream_s3_hooks:local_retention_fun(StreamId)}],
+    #cfg{stream = StreamId, dir = Dir, shared = Shared, counter = Cnt, epoch = Epoch} = Cfg,
+    Spec = [{'fun', rabbitmq_stream_s3_hooks:local_retention_fun(StreamId, Epoch)}],
     inc(State, ?C_LOCAL_TIER_RETENTION_EVALUATIONS, 1),
     EvalFun = fun
         ({{FstOff, _}, _FstTs, NumSegLeft}) when is_integer(FstOff) ->

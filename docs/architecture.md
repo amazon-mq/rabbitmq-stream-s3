@@ -127,13 +127,19 @@ Called during `osiris_log:init/2`, after the writer's counter and shared atomics
 ### `on_init(acceptor, Pid, Config)`
 
 Called when a replica (acceptor) starts. The hook:
-1. Registers the replica's context (directory, shared atomics, counter) with the manifest replica process so that retention evaluation can run on replica nodes.
+1. Registers the replica's context (directory, shared atomics, counter, epoch) with the manifest replica process so that retention evaluation can run on replica nodes.
 2. Sends `{register_acceptor, node()}` to the writer's replica reader via the registry. The writer responds with a sync message containing the current manifest and sequence number.
 3. Appends the local retention function.
 
 ### `on_retention_updated(Retention, Config)`
 
-Called when a user changes retention on a running stream. The hook re-appends the local retention function and forwards the new spec to the replica reader for remote tier retention evaluation.
+Called when a user changes retention on a running stream. The hook re-appends the local retention function and forwards the new spec to the replica reader for remote tier retention evaluation. Osiris passes the member's epoch in the map, which the local retention function needs.
+
+### The local retention function
+
+The function deletes the local segments the remote tier holds. It keeps the segment that holds the manifest's last chunk (`next_offset - 1`) and every later one, so that reconciliation after a leader change can find the manifest's last chunk in the new leader's log. When `next_offset` falls on a segment boundary this costs one extra segment.
+
+It trims only when this node's cached manifest was written in the member's own epoch. After a leader change, the new leader's cache row reaches the new epoch only through the commit that follows reconciliation, and a replica's only through the new leader's first sync. Until then the cached manifest may describe chunks of another timeline at offsets where the member holds the leader's chunks, and trimming by offset would delete chunks that are not uploaded. A member in an older epoch, for example on a partitioned node, trims against that epoch's manifest, which matches its log. No member trims on the manifest between an election and the new leader's first commit or sync. User retention is not affected.
 
 ## Stream discovery
 

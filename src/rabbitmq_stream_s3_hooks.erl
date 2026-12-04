@@ -20,7 +20,7 @@ retention is updated.
     on_init/3,
     on_retention_updated/2,
     on_retention_evaluated/2,
-    local_retention_fun/1,
+    local_retention_fun/2,
     discover/0,
     reconcile/0
 ]).
@@ -79,7 +79,7 @@ on_init(writer, Pid, #{name := Name, dir := Dir, shared := Shared, counter := Co
                 #{domain => ?RMQLOG_DOMAIN_STREAM_S3}
             )
     end,
-    append_retention(StreamId, Config);
+    append_retention(StreamId, Epoch, Config);
 on_init(acceptor, Pid, #{name := Name, leader_pid := LeaderPid, counter := Counter} = Config) ->
     StreamId = rabbitmq_stream_s3:ensure_stream_id(Name),
     WriterNode = node(LeaderPid),
@@ -93,10 +93,11 @@ on_init(acceptor, Pid, #{name := Name, leader_pid := LeaderPid, counter := Count
     %% finishes init, so a consumer attaching on this node fails closed (and
     %% retries) until the writer's sync lands, rather than serving from the
     %% local tier alone.
+    Epoch = maps:get(epoch, Config, undefined),
     _ = rabbitmq_stream_s3_manifest_replica:register_replica_context(
-        StreamId, Pid, Dir, Shared, Counter
+        StreamId, Pid, Dir, Shared, Counter, Epoch
     ),
-    append_retention(StreamId, Config);
+    append_retention(StreamId, Epoch, Config);
 on_init(acceptor, Pid, #{name := Name, counter := Counter} = Config) ->
     StreamId = rabbitmq_stream_s3:ensure_stream_id(Name),
     Shared = maps:get(shared, Config),
@@ -105,10 +106,11 @@ on_init(acceptor, Pid, #{name := Name, counter := Counter} = Config) ->
     %% periodic replica reconciliation will register this node and sync it.
     %% Until then readers fail closed on the pending row that
     %% register_replica_context marks.
+    Epoch = maps:get(epoch, Config, undefined),
     _ = rabbitmq_stream_s3_manifest_replica:register_replica_context(
-        StreamId, Pid, Dir, Shared, Counter
+        StreamId, Pid, Dir, Shared, Counter, Epoch
     ),
-    append_retention(StreamId, Config).
+    append_retention(StreamId, Epoch, Config).
 
 -doc """
 Called when retention is updated on a running stream.
@@ -117,13 +119,26 @@ Re-appends the local retention function and notifies the remote replica
 reader of the new user spec (if one exists locally).
 """.
 -spec on_retention_updated([osiris:retention_spec()], map()) -> [osiris:retention_spec()].
-on_retention_updated(Retention, #{name := Name}) ->
+on_retention_updated(Retention, #{name := Name} = Log) ->
     StreamId = rabbitmq_stream_s3:ensure_stream_id(Name),
+    case Log of
+        #{epoch := _} ->
+            ok;
+        _ ->
+            ?LOG_WARNING(
+                "Osiris did not pass the member's epoch for stream ~ts, so local "
+                "retention will not delete segments the remote tier holds",
+                [StreamId],
+                #{domain => ?RMQLOG_DOMAIN_STREAM_S3}
+            )
+    end,
     case rabbitmq_stream_s3_registry:whereis_name({StreamId, node()}) of
         undefined -> ok;
         Pid -> gen_server:cast(Pid, {retention_updated, Retention})
     end,
-    [{'fun', local_retention_fun(StreamId)} | Retention].
+    %% An Osiris that does not pass the member's epoch gets a fun that never
+    %% trims on the manifest.
+    [{'fun', local_retention_fun(StreamId, maps:get(epoch, Log, undefined))} | Retention].
 
 -doc """
 Called after retention evaluation sets the first_offset and
@@ -291,8 +306,9 @@ register_replica_context(Pid, StreamId) ->
     #{dir := Dir, shared := Shared, reference := Reference} =
         osiris_util:get_reader_context(Pid),
     Counter = osiris_counters:fetch({osiris_replica, Reference}),
+    Epoch = counters_epoch({osiris_replica, Reference}),
     rabbitmq_stream_s3_manifest_replica:register_replica_context(
-        StreamId, Pid, Dir, Shared, Counter
+        StreamId, Pid, Dir, Shared, Counter, Epoch
     ).
 
 %% Re-request a manifest sync for a replica whose context is registered but
@@ -340,8 +356,16 @@ register_with_writer(StreamId, Reference) ->
             error
     end.
 
-append_retention(StreamId, Config) ->
-    Fun = {'fun', local_retention_fun(StreamId)},
+%% The member's epoch from its Osiris counters, or `undefined' before Osiris has
+%% set it, in which case manifest-driven local retention does not trim.
+counters_epoch(Key) ->
+    case osiris_counters:overview(Key) of
+        #{epoch := Epoch} -> Epoch;
+        _ -> undefined
+    end.
+
+append_retention(StreamId, Epoch, Config) ->
+    Fun = {'fun', local_retention_fun(StreamId, Epoch)},
     maps:update_with(retention, fun(R) -> [Fun | R] end, [Fun], Config).
 
 discover_child({_Id, Pid, worker, [osiris_writer]}) when is_pid(Pid) ->
@@ -376,7 +400,7 @@ attach_writer(Pid) ->
     StreamId = rabbitmq_stream_s3:ensure_stream_id(Name),
     %% Seshat registers writer counters under {osiris_writer, Reference}.
     Counter = osiris_counters:fetch({osiris_writer, Reference}),
-    #{epoch := Epoch} = osiris_counters:overview({osiris_writer, Reference}),
+    Epoch = counters_epoch({osiris_writer, Reference}),
     %% Start the replica reader with no remote retention: its authoritative
     %% value is set just below by the update_retention/2 call, whose
     %% on_retention_updated/2 hook casts the preserved policy to the reader.
@@ -419,11 +443,12 @@ attach_replica(Pid) ->
     StreamId = rabbitmq_stream_s3:ensure_stream_id(Name),
     %% Seshat registers replica counters under {osiris_replica, Reference}.
     Counter = osiris_counters:fetch({osiris_replica, Reference}),
+    Epoch = counters_epoch({osiris_replica, Reference}),
     %% Same pending marker as on_init(acceptor, ...), applied by
     %% register_replica_context: readers fail closed until the writer's sync
     %% lands. Re-discovery of an already synced replica changes nothing.
     _ = rabbitmq_stream_s3_manifest_replica:register_replica_context(
-        StreamId, Pid, Dir, Shared, Counter
+        StreamId, Pid, Dir, Shared, Counter, Epoch
     ),
     %% Register with the writer's replica reader for manifest broadcast.
     %% If the writer's replica reader isn't up yet, the cast is skipped;
@@ -449,12 +474,33 @@ retention_transform() ->
         [Spec || Spec <- CurrentSpec, element(1, Spec) =/= 'fun']
     end.
 
-local_retention_fun(StreamId) ->
+-doc """
+The local retention fun of a member in `Epoch`: delete the segments the remote
+tier holds, keeping the one that holds the manifest's last chunk.
+
+It trims only when this node's cached manifest was written in the member's own
+epoch. After a leader change, the new leader's row reaches the new epoch only
+through the commit that follows reconciliation, and a replica's only through
+the new leader's first sync. Until then the cached manifest may describe
+chunks of another timeline at offsets where the member holds the leader's, and
+trimming by offset would delete chunks the remote tier does not hold. A
+member in an older epoch, for example on a partitioned node, trims against
+that epoch's manifest, which matches its log.
+""".
+-spec local_retention_fun(
+    stream_id(), osiris:epoch() | undefined | fun(() -> osiris:epoch() | undefined)
+) ->
+    fun(([filename()]) -> {[filename()], [filename()]}).
+local_retention_fun(StreamId, EpochFun) when is_function(EpochFun, 0) ->
+    fun(IdxFiles) -> (local_retention_fun(StreamId, EpochFun()))(IdxFiles) end;
+local_retention_fun(StreamId, Epoch) ->
     fun(IdxFiles) ->
-        case rabbitmq_stream_s3_manifest_replica:get_range(StreamId) of
-            {_FirstOffset, NextOffset} ->
+        case rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId) of
+            {#manifest{entries = Entries, next_offset = NextOffset}, Epoch} when
+                Entries =/= <<>>, is_integer(Epoch)
+            ->
                 eval_local_retention(IdxFiles, NextOffset);
-            empty ->
+            _ ->
                 {[], IdxFiles}
         end
     end.
@@ -472,10 +518,11 @@ eval_local_retention([], _NextTieredOffset, ToDelete, ToKeep) ->
     {lists:reverse(ToDelete), ToKeep};
 eval_local_retention([IdxFile | Rest], NextTieredOffset, ToDelete, ToKeep) ->
     Offset = rabbitmq_stream_s3:index_file_offset(IdxFile),
-    %% NOTE: if `Offset =:= NextTieredOffset`, then the segment file before
-    %% this was fully uploaded since `NextTieredOffset` is the last offset to
-    %% be successfully uploaded, plus one.
-    case Offset > NextTieredOffset of
+    %% Keep the segments from the one that holds the manifest's last chunk
+    %% (`NextTieredOffset - 1') on. When `Offset =:= NextTieredOffset' the
+    %% segment before this one holds the last chunk, and reconciliation after
+    %% a leader change needs it to find the common point.
+    case Offset >= NextTieredOffset of
         true ->
             eval_local_retention(Rest, NextTieredOffset, ToDelete, [IdxFile | ToKeep]);
         false ->
@@ -507,6 +554,58 @@ eval_local_retention_test() ->
         {[], IdxFiles},
         eval_local_retention(IdxFiles, 0)
     ),
+    %% On a segment boundary, the segment that holds the last chunk is kept.
+    ?assertEqual(
+        {Idxs([0, 100]), Idxs([200, 300, 400])},
+        eval_local_retention(IdxFiles, 300)
+    ),
+    ?assertEqual(
+        {Idxs([0, 100, 200]), Idxs([300, 400])},
+        eval_local_retention(IdxFiles, 400)
+    ),
     ok.
 
+local_retention_gate_test_() ->
+    {setup,
+        fun() ->
+            {ok, Pid} = rabbitmq_stream_s3_manifest_replica:start_link(),
+            unlink(Pid),
+            Pid
+        end,
+        fun(Pid) -> gen_server:stop(Pid) end, fun(_) ->
+            Stream = <<"gate-stream">>,
+            Idxs = [rabbitmq_stream_s3:offset_filename(O, <<"index">>) || O <- [0, 100, 200]],
+            Manifest = #manifest{
+                first_offset = 0,
+                next_offset = 150,
+                entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, 1, 1),
+                epochs = [{2, 149}]
+            },
+            Eval = fun(Epoch) -> (local_retention_fun(Stream, Epoch))(Idxs) end,
+            Keep = {[], Idxs},
+            Trim = {[hd(Idxs)], tl(Idxs)},
+            [
+                %% No cached manifest.
+                ?_assertEqual(Keep, Eval(2)),
+                {inorder, [
+                    ?_assertEqual(
+                        ok, rabbitmq_stream_s3_manifest_replica:put_manifest(Stream, Manifest, 2)
+                    ),
+                    ?_assertEqual(Trim, Eval(2)),
+                    %% A member in another epoch, or of unknown epoch, keeps
+                    %% everything.
+                    ?_assertEqual(Keep, Eval(3)),
+                    ?_assertEqual(Keep, Eval(1)),
+                    ?_assertEqual(Keep, Eval(undefined)),
+                    %% The epoch can be read when the run executes.
+                    ?_assertEqual(Trim, Eval(fun() -> 2 end)),
+                    ?_assertEqual(Keep, Eval(fun() -> undefined end)),
+                    %% A manifest cached without an epoch is never trimmed against.
+                    ?_assertEqual(
+                        ok, rabbitmq_stream_s3_manifest_replica:put_manifest(Stream, Manifest)
+                    ),
+                    ?_assertEqual(Keep, Eval(undefined))
+                ]}
+            ]
+        end}.
 -endif.

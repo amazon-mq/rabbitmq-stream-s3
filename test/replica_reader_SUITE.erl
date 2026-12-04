@@ -73,6 +73,7 @@ groups() ->
             range_advances_monotonically,
             retention_reclaims_uploaded_segments,
             sync_triggers_local_retention_on_idle_replica,
+            replica_keeps_segments_for_a_manifest_of_another_epoch,
             message_count_reflects_remote_tier,
             resumes_after_restart,
             records_epoch_history,
@@ -428,10 +429,45 @@ retention_reclaims_uploaded_segments(Config) ->
     Fragments = list_fragment_offsets(Config),
     ?assert(length(Fragments) > 1),
 
-    %% Retention will eventually reclaim everything but the current segment.
-    ?awaitMatch([_], list_segment_offsets(Config), 1_000).
+    %% Retention reclaims every segment below the one that holds the
+    %% manifest's last chunk.
+    ?awaitMatch(
+        true,
+        list_segment_offsets(Config) =:= retained_segments(Segments, Config),
+        1_000
+    ).
+
+%% The local segments manifest-driven local retention keeps: the one that holds
+%% the manifest's last chunk and every later one.
+retained_segments(Segments, Config) ->
+    {_, NextOffset} = get_range(Config),
+    Holder = lists:max([S || S <- Segments, S < NextOffset]),
+    [S || S <- Segments, S >= Holder].
 
 sync_triggers_local_retention_on_idle_replica(Config) ->
+    {Segments, Member} = sync_replica_in_epoch(Config, 1),
+    %% The sync alone (no edits, no new writes) reclaims the older local
+    %% segments, keeping the one that holds the manifest's last chunk.
+    ?awaitMatch(
+        true,
+        list_segment_offsets(Config) =:= retained_segments(Segments, Config),
+        5000
+    ),
+    ?assert(length(list_segment_offsets(Config)) < length(Segments)),
+    exit(Member, kill).
+
+%% A replica in a newer epoch than the manifest it holds keeps its segments:
+%% after a leader change its chunks at those offsets may not be the chunks the
+%% manifest describes.
+replica_keeps_segments_for_a_manifest_of_another_epoch(Config) ->
+    {Segments, Member} = sync_replica_in_epoch(Config, 2),
+    timer:sleep(500),
+    ?assertEqual(Segments, list_segment_offsets(Config)),
+    exit(Member, kill).
+
+%% Seed a multi-segment log, register it as a replica in `MemberEpoch' and sync
+%% it a manifest of epoch 1 covering the whole log.
+sync_replica_in_epoch(Config, MemberEpoch) ->
     %% #75 (replica node, the scenario the issue describes). A replica that was
     %% offline, rejoins and receives a full manifest sync, then sees its stream
     %% go idle, must reclaim the local segments already durable in the remote
@@ -448,7 +484,8 @@ sync_triggers_local_retention_on_idle_replica(Config) ->
         {segment, [{chunk, #{records => 5, size => 600}}]},
         {segment, [{chunk, #{records => 5, size => 600}}]}
     ]),
-    ?assert(length(list_segment_offsets(Config)) > 1),
+    Segments = list_segment_offsets(Config),
+    ?assert(length(Segments) > 1),
 
     %% Register a replica context for this stream pointing at the seeded log,
     %% as the acceptor hook does on a replica node.
@@ -463,7 +500,7 @@ sync_triggers_local_retention_on_idle_replica(Config) ->
         end
     end),
     ok = rabbitmq_stream_s3_manifest_replica:register_replica_context(
-        StreamId, Member, Dir, Shared, Counter
+        StreamId, Member, Dir, Shared, Counter, MemberEpoch
     ),
 
     %% Build a manifest covering all the seeded data (next_offset = end of log)
@@ -473,11 +510,7 @@ sync_triggers_local_retention_on_idle_replica(Config) ->
     ]),
     Covering = Manifest#manifest{next_offset = NextOffset},
     ok = rabbitmq_stream_s3_manifest_replica:sync(StreamId, 0, 1, Covering),
-
-    %% The sync alone (no edits, no new writes) reclaims the older local
-    %% segments: only the active segment remains.
-    ?awaitMatch([_], list_segment_offsets(Config), 5000),
-    exit(Member, kill).
+    {Segments, Member}.
 
 message_count_reflects_remote_tier(Config) ->
     StreamId = ?config(stream_id, Config),
@@ -500,13 +533,18 @@ message_count_reflects_remote_tier(Config) ->
     await_offset(StreamId, CurrentSegment),
 
     %% Wait for local retention to trim uploaded segments.
-    ?awaitMatch([_], list_segment_offsets(Config), 1_000),
+    Segments = list_segment_offsets(Config),
+    ?awaitMatch(
+        true,
+        list_segment_offsets(Config) =:= retained_segments(Segments, Config),
+        1_000
+    ),
 
-    %% After local retention, only one segment remains. Its offset is the
-    %% local tier's first offset and must be > 0 (earlier segments were
-    %% trimmed). The manifest covers from offset 0, so the counter should
-    %% report 0 (the manifest's first_offset), not the local segment offset.
-    [LocalFirst] = list_segment_offsets(Config),
+    %% After local retention, the first remaining segment's offset is the local
+    %% tier's first offset and must be > 0 (earlier segments were trimmed). The
+    %% manifest covers from offset 0, so the counter should report 0 (the
+    %% manifest's first_offset), not the local segment offset.
+    [LocalFirst | _] = list_segment_offsets(Config),
     ?assert(LocalFirst > 0),
 
     #manifest{first_offset = ManifestFirst} =
