@@ -112,7 +112,8 @@ groups() ->
             replication_happy_path,
             uploads_only_committed_chunks,
             replication_survives_reader_restart,
-            reconcile_recovers_replica_after_cache_restart
+            reconcile_recovers_replica_after_cache_restart,
+            leader_change_truncates_the_remote_tier
         ]}
     ].
 
@@ -1786,6 +1787,148 @@ replication_survives_reader_restart(Config) ->
     [osiris:write(Writer, undefined, I, Record) || I <- lists:seq(11, 30)],
     ok = await_offset(StreamId, N1 + 5),
     ?awaitMatch({_, N2} when N2 > N1, get_range(Config, ReplicaNode), 3000).
+
+%% A two-member stream uploads in epoch 1. The cluster then restarts in epoch 2
+%% with a leader that lost its chunks after C, as a hard crash can lose unsynced
+%% writes on a majority, and writes its own chunks after C. The remote tier
+%% follows: the manifest on both nodes is cut after C and continues on the new
+%% timeline, the cut objects are deleted, the replica's local log is truncated
+%% by Osiris to the same point, and a consumer that had read the old timeline
+%% past C is closed rather than continuing on the new one.
+leader_change_truncates_the_remote_tier(Config) ->
+    StreamId = ?config(stream_id, Config),
+    ReplicaNode = ?config(replica_node, Config),
+    WriterCfg = ?config(writer_cfg, Config),
+    SegmentSize = #{max_segment_size_bytes => 1500},
+    Remote = #{fragment_target_size => 700},
+    Record = binary:copy(<<"R">>, 300),
+
+    {Writer1, _} = start_cluster(Config, [ReplicaNode], SegmentSize, Remote),
+    [
+        begin
+            ok = osiris_writer:write(Writer1, Record),
+            flush_writer(Writer1)
+        end
+     || _ <- lists:seq(1, 13)
+    ],
+    %% Three chunks reach the fragment target, so chunks 0 to 11 are uploaded
+    %% and chunk 12 is past the manifest. The consumer then has to refresh at
+    %% the end of the manifest instead of reaching the end of the stream.
+    await_offset(Config, 12),
+    #manifest{next_offset = N, epochs = [{1, Last}]} =
+        Manifest1 =
+        rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId),
+    ?awaitMatch({_, N}, get_range(Config, ReplicaNode), 5000),
+
+    %% The leader's local log keeps the segment that holds the manifest's last
+    %% chunk. Its first chunk C is in the manifest and is not the last, so the
+    %% cut lands inside the manifest.
+    ReaderCfg = reader_config(Writer1, Config),
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 5000),
+    C = osiris_log_shared:first_chunk_id(Shared),
+    ?assert(C < Last, {layout, C, Manifest1}),
+
+    %% A consumer reads the old timeline from the remote tier up to the
+    %% manifest's last chunk.
+    {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
+    ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader0)),
+    Reader1 = read_until(Reader0, Last),
+
+    %% Leader change: the leader lost its chunks after C.
+    ClusterCfg = maps:merge(WriterCfg, #{replica_nodes => [ReplicaNode]}),
+    ok = osiris:stop_cluster(ClusterCfg),
+    truncate_local_log(Config, {1, C}),
+    {Writer2, _} = start_cluster(Config, [ReplicaNode], SegmentSize#{epoch => 2}, Remote),
+
+    %% The manifest is cut after C on both nodes.
+    ?awaitMatch(
+        {#manifest{epochs = [{1, C}]}, 2},
+        rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+        5000
+    ),
+    ?awaitMatch(
+        {#manifest{epochs = [{1, C}]}, 2},
+        erpc:call(ReplicaNode, rabbitmq_stream_s3_manifest_replica, get_manifest_and_epoch, [
+            StreamId
+        ]),
+        5000
+    ),
+
+    %% The consumer had delivered chunks after C. It is closed.
+    ?assertExit(
+        {remote_tier_timeline_changed, StreamId, {1, Last}},
+        rabbitmq_stream_s3_log_reader:chunk_iterator(Reader1, 1, undefined)
+    ),
+
+    %% Tiering continues on the new timeline.
+    [
+        begin
+            ok = osiris_writer:write(Writer2, Record),
+            flush_writer(Writer2)
+        end
+     || _ <- lists:seq(1, 6)
+    ],
+    await_offset(Config, C + 4),
+    ?assertMatch(
+        #manifest{epochs = [{1, C}, {2, _}]},
+        rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId)
+    ),
+    ?awaitMatch(
+        #manifest{epochs = [{1, C}, {2, _}]},
+        erpc:call(ReplicaNode, rabbitmq_stream_s3_manifest_replica, get_manifest, [StreamId]),
+        5000
+    ),
+
+    %% The bucket holds exactly the fragments the manifest references at or
+    %% above its first offset: the cut objects are gone.
+    ?awaitMatch(
+        true,
+        live_fragment_offsets(StreamId) =:= list_fragment_offsets(Config),
+        5000
+    ),
+
+    %% Osiris truncated the replica's log to the same point: it holds no chunk
+    %% of epoch 1 after C. (Its local retention may since have trimmed the
+    %% segments the remote tier holds, now that the new leader has synced it.)
+    ReplicaDir = filename:join(
+        erpc:call(ReplicaNode, application, get_env, [osiris, data_dir, undefined]),
+        maps:get(name, WriterCfg)
+    ),
+    {_, ReplicaEpochs} = replica_overview(ReplicaNode, ReplicaDir),
+    ?assertEqual([], [Id || {1, Id} <- ReplicaEpochs, Id > C]),
+    ?assertMatch({2, _}, lists:last(ReplicaEpochs)),
+    ok = osiris:stop_cluster(ClusterCfg#{epoch => 2}).
+
+%% The offsets of the fragments the cached manifest references at or above its
+%% first offset.
+live_fragment_offsets(StreamId) ->
+    Manifest = rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId),
+    lists:sort([
+        O
+     || #fragment_ref{offset = O} <- rabbitmq_stream_s3_fragment_iterator:all_refs(
+            Manifest, rabbitmq_stream_s3_manifest:get_group_fun(StreamId)
+        ),
+        O >= Manifest#manifest.first_offset
+    ]).
+
+%% The replica's local retention can delete a segment while the overview reads
+%% the directory.
+replica_overview(Node, Dir) ->
+    try
+        erpc:call(Node, osiris_log, overview, [Dir])
+    catch
+        throw:missing_file -> replica_overview(Node, Dir)
+    end.
+
+%% Read chunks until the one with ID `Last' has been delivered.
+read_until(Reader0, Last) ->
+    {ok, #{chunk_id := ChunkId}, _Iter, Reader} =
+        rabbitmq_stream_s3_log_reader:chunk_iterator(Reader0, 1, undefined),
+    case ChunkId >= Last of
+        true -> Reader;
+        false -> read_until(Reader, Last)
+    end.
 
 reconcile_recovers_replica_after_cache_restart(Config) ->
     %% The per-node manifest_replica singleton holds the replica's per-stream
