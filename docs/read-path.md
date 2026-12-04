@@ -145,6 +145,18 @@ If a GET returns 404 (fragment deleted by retention between iterator creation an
 
 The consumer sees a gap (offsets between the deleted fragment and the oldest available are skipped). This is the same behavior as vanilla streaming retention: consumers are repositioned at the oldest available data.
 
+### Timeline checks
+
+After a leader change, reconciliation can cut or discard chunks that a consumer has already read from the remote tier (see [manifest.md](./manifest.md), Resolving the manifest). A consumer that continued would read chunks of two timelines. The remote reader records the epoch and ID of the last chunk header it served, and the log reader the last chunk it read. They check that chunk whenever the reader moves to a new source of truth:
+
+- When the remote reader refreshes its iterator from the manifest cache, after a 404 or at the end of its iterator, the chunk must be on the refreshed manifest's timeline (`rabbitmq_stream_s3_timeline:on_timeline/2` against its epoch history)
+- When the log reader hands off to the local tier, the chunk must be on the local log's timeline (its `osiris_log:last_epoch_chunk_ids/2`). When the local log does not hold the chunk's offset, because it is empty (for example after Osiris wiped a divergent replica) or local retention removed it, the cached manifest's history decides instead
+- When the log reader replaces a remote reader that died, the chunk must be on the timeline of what the replacement opens on: the cached manifest, or the local log. The replacement remote reader is given the chunk for its own later checks
+
+Retention does not prune the manifest's epoch history, and the first epoch of a history has no lower bound, so a chunk that retention removed after the consumer read it passes, and the 404 handling above continues as before. A chunk that fails the check closes the consumer: the log reader exits with `{remote_tier_timeline_changed, StreamId, {Epoch, ChunkId}}` in the process that called it, as a CRC failure does, which closes the stream connection, and the client resubscribes. A reader that has not yet delivered a chunk has nothing to check.
+
+After a truncation, a reader positioned in a fragment that was replaced by its prefix gets a 404 and, as for retention, skips to the next fragment after it, so it misses the kept chunks of the replaced fragment that it had not read yet.
+
 ## Fragment iterator
 
 The fragment iterator (`rabbitmq_stream_s3_fragment_iterator`) provides forward iteration over the manifest tree's leaf entries (fragments). It hides the tree structure from the remote reader.

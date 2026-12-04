@@ -91,7 +91,10 @@ tier.
     fragment :: osiris:offset(),
     position :: byte_offset(),
     filter :: osiris_bloom:mstate() | undefined,
-    chunk_selector :: all | user_data
+    chunk_selector :: all | user_data,
+    %% The epoch and ID of the last chunk read from the remote tier. The
+    %% handoff to the local tier checks it against the local log's timeline.
+    last :: {osiris:epoch(), osiris:offset()} | undefined
 }).
 
 -record(?MODULE, {
@@ -452,8 +455,8 @@ restart_remote_send_file(_Socket, _State, _Callback, _NextOffset, Attempt) when
     Attempt =< 0
 ->
     {error, remote_reader_unavailable};
-restart_remote_send_file(Socket, #?MODULE{config = Config}, Callback, NextOffset, Attempt) ->
-    case reinit_remote(NextOffset, Config) of
+restart_remote_send_file(Socket, #?MODULE{config = Config} = State, Callback, NextOffset, Attempt) ->
+    case reinit_remote(NextOffset, last_delivered(State), Config) of
         {ok, NewState} ->
             send_file(Socket, NewState, Callback, undefined, Attempt - 1);
         {error, _} = Err ->
@@ -521,7 +524,7 @@ send_file0(
                     close_deferred(DeferredClose),
                     counters:add(counter(), ?C_REMOTE_CLOSE, 1),
                     rabbitmq_stream_s3_remote_reader:stop(Remote1#remote.pid),
-                    case become_local_init(Remote1#remote.next_offset, Config) of
+                    case become_local_init(Remote1, Config) of
                         {ok, State} ->
                             send_file(Socket, State, Callback, undefined);
                         {error, _} = Err ->
@@ -547,11 +550,11 @@ send_file0(
                     ),
                     Err
             end;
-        {become_local, _} ->
+        {become_local, _, Remote} ->
             close_deferred(DeferredClose),
             counters:add(counter(), ?C_REMOTE_CLOSE, 1),
-            rabbitmq_stream_s3_remote_reader:stop(Remote0#remote.pid),
-            case become_local_init(Remote0#remote.next_offset, Config) of
+            rabbitmq_stream_s3_remote_reader:stop(Remote#remote.pid),
+            case become_local_init(Remote, Config) of
                 {ok, State} ->
                     send_file(Socket, State, Callback, undefined);
                 {error, _} = Err ->
@@ -610,8 +613,8 @@ chunk_iterator(State, Credit, PrevIter, DeferredClose, Attempt) ->
 
 restart_remote_chunk_iterator(_State, _Credit, _NextOffset, Attempt) when Attempt =< 0 ->
     {error, remote_reader_unavailable};
-restart_remote_chunk_iterator(#?MODULE{config = Config}, Credit, NextOffset, Attempt) ->
-    case reinit_remote(NextOffset, Config) of
+restart_remote_chunk_iterator(#?MODULE{config = Config} = State, Credit, NextOffset, Attempt) ->
+    case reinit_remote(NextOffset, last_delivered(State), Config) of
         {ok, NewState} ->
             chunk_iterator(NewState, Credit, undefined, undefined, Attempt - 1);
         {error, _} = Err ->
@@ -663,7 +666,7 @@ chunk_iterator0(
                     close_deferred(DeferredClose),
                     counters:add(counter(), ?C_REMOTE_CLOSE, 1),
                     rabbitmq_stream_s3_remote_reader:stop(Remote1#remote.pid),
-                    case become_local_init(Remote1#remote.next_offset, Config) of
+                    case become_local_init(Remote1, Config) of
                         {ok, State} ->
                             chunk_iterator(State, Credit, undefined, undefined);
                         {error, _} = Err ->
@@ -677,11 +680,11 @@ chunk_iterator0(
                 {error, timeout} = Err ->
                     Err
             end;
-        {become_local, _} ->
+        {become_local, _, Remote} ->
             close_deferred(DeferredClose),
             counters:add(counter(), ?C_REMOTE_CLOSE, 1),
-            rabbitmq_stream_s3_remote_reader:stop(Remote0#remote.pid),
-            case become_local_init(Remote0#remote.next_offset, Config) of
+            rabbitmq_stream_s3_remote_reader:stop(Remote#remote.pid),
+            case become_local_init(Remote, Config) of
                 {ok, State} ->
                     chunk_iterator(State, Credit, undefined, undefined);
                 {error, _} = Err ->
@@ -786,7 +789,7 @@ iodata_prefix([], Len, _Acc) ->
 %% TODO: revise this comment as more moves into the server.
 -spec read_header(#remote{}) ->
     {ok, osiris_log:header_map(), #remote{}}
-    | {become_local, osiris:offset()}
+    | {become_local, osiris:offset(), #remote{}}
     | {end_of_stream, #remote{}}
     | {error, timeout}
     | {error, {remote_reader_down, term()}}.
@@ -825,7 +828,7 @@ read_header1(
             Remote = Remote0#remote{next_offset = Offset, position = ?SEGMENT_HEADER_B},
             read_header(Remote);
         {become_local, Offset} ->
-            {become_local, Offset};
+            {become_local, Offset, Remote0};
         end_of_stream ->
             {end_of_stream, Remote0};
         {error, {remote_reader_down, _}} = Err ->
@@ -847,20 +850,22 @@ read_header2(
     {ok, Header} = osiris_log:parse_header(HeaderBin1, Position0),
     #{
         type := ChunkType,
+        epoch := Epoch,
         chunk_id := NextChId0,
         num_records := NumRecords,
         next_position := NextPosition,
         filter_size := FilterSize
     } = Header,
+    Remote1 = Remote0#remote{last = {Epoch, NextChId0}},
     case is_chunk_selected(ChunkSelector, ChunkType) of
         true ->
             ChunkFilter = binary:part(HeaderBin, ?CHUNK_HEADER_B, FilterSize),
             case is_bloom_match(ChunkFilter, Filter0) of
                 true ->
-                    {ok, Header, Remote0};
+                    {ok, Header, Remote1};
                 false ->
                     %% skip and recurse
-                    Remote = Remote0#remote{
+                    Remote = Remote1#remote{
                         next_offset = NextChId0 + NumRecords,
                         position = NextPosition
                     },
@@ -868,7 +873,7 @@ read_header2(
             end;
         false ->
             %% skip and recurse
-            Remote = Remote0#remote{
+            Remote = Remote1#remote{
                 next_offset = NextChId0 + NumRecords,
                 position = NextPosition
             },
@@ -943,7 +948,17 @@ init_local_reader(OffsetSpec, Config) ->
 %% Transition from the remote tier to the local tier after a become_local.
 %% Logs the local tier's offset bounds against the requested offset so a
 %% failed or premature transition can be diagnosed from the logs.
-become_local_init(NextOffset, #{name := StreamId, shared := Shared} = Config) ->
+%%
+%% The last chunk read from the remote tier must be on the local log's
+%% timeline. After a leader change the manifest can still hold another
+%% timeline's chunks until reconciliation cuts them, and continuing locally
+%% after one of them would deliver chunks of two timelines. The consumer is
+%% closed instead, as a CRC failure closes it, and resubscribes.
+become_local_init(
+    #remote{next_offset = NextOffset, last = Last},
+    #{name := StreamId, shared := Shared} = Config
+) ->
+    ok = check_local_timeline(StreamId, Last, Config),
     Result = init_local_reader(NextOffset, Config),
     Tag =
         case Result of
@@ -964,6 +979,46 @@ become_local_init(NextOffset, #{name := StreamId, shared := Shared} = Config) ->
         ?DOMAIN
     ),
     Result.
+
+check_local_timeline(_StreamId, undefined, _Config) ->
+    ok;
+check_local_timeline(StreamId, {_, ChunkId} = Last, #{dir := Dir}) ->
+    case local_overview(Dir, 3) of
+        {{LocalFirst, LocalLast}, Epochs} when ChunkId >= LocalFirst, ChunkId =< LocalLast ->
+            case rabbitmq_stream_s3_timeline:on_timeline(Last, Epochs) of
+                true -> ok;
+                false -> timeline_changed(StreamId, Last, Epochs, "the local log's")
+            end;
+        _ ->
+            %% The local log does not hold the chunk's offset: it is empty, for
+            %% example after Osiris wiped a divergent replica, or local retention
+            %% removed it. The manifest's history, which retention does not
+            %% prune, decides instead.
+            check_remote_timeline(StreamId, Last)
+    end.
+
+%% Close the consumer, as a CRC failure does, so that it resubscribes on the new
+%% timeline.
+-spec timeline_changed(stream_id(), {osiris:epoch(), osiris:offset()}, list(), string()) ->
+    no_return().
+timeline_changed(StreamId, Last, Epochs, Source) ->
+    ?LOG_WARNING(
+        "Closing the reader for stream ~ts: the last chunk it read from the remote "
+        "tier ~w is not on ~ts timeline (epochs ~w)",
+        [StreamId, Last, Source, Epochs],
+        ?DOMAIN
+    ),
+    exit({remote_tier_timeline_changed, StreamId, Last}).
+
+%% Retention can delete a segment while the overview reads the directory. A log
+%% that cannot be read is treated as empty.
+local_overview(Dir, Attempts) ->
+    try
+        osiris_log:overview(Dir)
+    catch
+        throw:missing_file when Attempts > 1 -> local_overview(Dir, Attempts - 1);
+        throw:missing_file -> {empty, []}
+    end.
 
 init_remote_reader(
     #remote_location{
@@ -1043,14 +1098,45 @@ maybe_become_remote(Offset, #?MODULE{config = Config, mode = Local}) ->
 %% resolve the current offset and start a fresh reader so the subscription
 %% self-heals instead of wedging on the dead pid. The offset may now resolve to
 %% the local tier, in which case a local reader is returned.
-reinit_remote(NextOffset, Config) ->
+%%
+%% The new reader resolves against the current manifest, which a new leader may
+%% have cut since, so the last chunk this consumer read is checked against what
+%% the new reader opens on, and handed to a new remote reader for its own
+%% checks.
+reinit_remote(NextOffset, Last, #{name := StreamId} = Config) ->
     counters:add(counter(), ?C_REMOTE_READER_RESTART, 1),
     ?LOG_WARNING(
         "Remote tier reader exited unexpectedly; restarting at offset ~b",
         [NextOffset],
         ?DOMAIN
     ),
-    init_offset_reader(NextOffset, Config).
+    case init_offset_reader(NextOffset, Config) of
+        {ok, #?MODULE{mode = #remote{pid = Pid} = Remote} = State} when Last =/= undefined ->
+            ok = check_remote_timeline(StreamId, Last),
+            ok = rabbitmq_stream_s3_remote_reader:set_last(Pid, Last),
+            {ok, State#?MODULE{mode = Remote#remote{last = Last}}};
+        {ok, #?MODULE{} = State} ->
+            ok = check_local_timeline(StreamId, Last, Config),
+            {ok, State};
+        Other ->
+            Other
+    end.
+
+last_delivered(#?MODULE{mode = #remote{last = Last}}) -> Last;
+last_delivered(#?MODULE{}) -> undefined.
+
+check_remote_timeline(StreamId, Last) ->
+    rabbitmq_stream_s3_manifest_replica:with_manifest(StreamId, #{
+        resolved => fun(#manifest{epochs = Epochs}) ->
+            case rabbitmq_stream_s3_timeline:on_timeline(Last, Epochs) of
+                true -> ok;
+                false -> timeline_changed(StreamId, Last, Epochs, "the manifest's")
+            end
+        end,
+        %% The reader that resolved has a manifest, so a row released since
+        %% means the member is going down with this reader.
+        pending => fun() -> ok end
+    }).
 
 -spec find_position(
     {offset, osiris:offset()} | {timestamp, osiris:timestamp()},
@@ -1351,6 +1437,11 @@ read(RemoteReader, Offset, Bytes, Hint, ReadFun, Attempt) ->
             ok
     end,
     case Result of
+        {error, {timeline_changed, StreamId, Last}} ->
+            %% The remote reader found that the manifest no longer holds the
+            %% chunks this consumer read, and stopped. Close the consumer, as a
+            %% CRC failure does, so that it resubscribes on the new timeline.
+            exit({remote_tier_timeline_changed, StreamId, Last});
         {error, timeout} when Attempt < ?READ_RETRY_ATTEMPTS ->
             ?LOG_DEBUG(
                 "Remote tier read timeout after ~bms, retrying"
@@ -1374,6 +1465,67 @@ read(RemoteReader, Offset, Bytes, Hint, ReadFun, Attempt) ->
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+%% The handoff to the local tier continues only from a chunk on the local log's
+%% timeline.
+check_local_timeline_test_() ->
+    {setup,
+        fun() ->
+            {ok, Pid} = rabbitmq_stream_s3_manifest_replica:start_link(),
+            unlink(Pid),
+            Dir = filename:join(
+                "/tmp", "log_reader_timeline_" ++ integer_to_list(erlang:unique_integer([positive]))
+            ),
+            Log0 = osiris_log:init(#{
+                dir => Dir,
+                name => Dir,
+                epoch => 3,
+                shared => osiris_log_shared:new(),
+                readers_counter_fun => fun(_) -> ok end,
+                log_hooks => undefined,
+                options => #{}
+            }),
+            Log = lists:foldl(fun(_, L) -> osiris_log:write([<<"r">>], L) end, Log0, [1, 2, 3]),
+            ok = osiris_log:close(Log),
+            {Pid, Dir}
+        end,
+        fun({Pid, Dir}) ->
+            gen_server:stop(Pid),
+            file:del_dir_r(Dir)
+        end,
+        fun({_Pid, Dir}) ->
+            %% The local log holds chunks 0 to 2 in epoch 3.
+            Config = #{dir => Dir},
+            Missing = #{dir => Dir ++ "_missing"},
+            [
+                ?_assertEqual(ok, check_local_timeline(<<"s">>, undefined, Config)),
+                ?_assertEqual(ok, check_local_timeline(<<"s">>, {3, 1}, Config)),
+                ?_assertEqual(ok, check_local_timeline(<<"s">>, {3, 2}, Config)),
+                ?_assertExit(
+                    {remote_tier_timeline_changed, <<"s">>, {2, 1}},
+                    check_local_timeline(<<"s">>, {2, 1}, Config)
+                ),
+                %% Outside the local log the manifest decides, and with no
+                %% cached manifest there is nothing to check against.
+                ?_assertEqual(ok, check_local_timeline(<<"s">>, {3, 5}, Config)),
+                ?_assertEqual(ok, check_local_timeline(<<"s">>, {2, 1}, Missing)),
+                {inorder, [
+                    ?_assertEqual(
+                        ok,
+                        rabbitmq_stream_s3_manifest_replica:put_manifest(
+                            <<"s">>,
+                            #manifest{first_offset = 9, next_offset = 9, epochs = [{2, 8}]},
+                            1
+                        )
+                    ),
+                    ?_assertEqual(ok, check_local_timeline(<<"s">>, {2, 5}, Missing)),
+                    ?_assertExit(
+                        {remote_tier_timeline_changed, <<"s">>, {1, 5}},
+                        check_local_timeline(<<"s">>, {1, 5}, Missing)
+                    )
+                ]}
+            ]
+        end}.
 
 %% A stream with no cache row at all is unresolved, exactly like an explicitly
 %% pending row: tiering is unconditional and plugin-wide, so a missing row is

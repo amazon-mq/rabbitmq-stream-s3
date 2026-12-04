@@ -69,7 +69,7 @@ Both profiles apply equal jitter (the delay is uniformly distributed in `[delay/
 - Data was lost on a majority of members, for example data directories were wiped.
 - An operator forced an election from a lagging member after quorum loss.
 
-**Impact assessment.** The remote tier follows the leader's timeline the way the replicas' local logs do, so it never keeps data the cluster dropped and never loses data the cluster keeps. Consumers reading the removed range from the remote tier while it is removed may see data that the cluster no longer has.
+**Impact assessment.** The remote tier follows the leader's timeline the way the replicas' local logs do, so it never keeps data the cluster dropped and never loses data the cluster keeps. A consumer that read the removed range from the remote tier before it was removed has seen data the cluster no longer has. When its reader next refreshes from the manifest or hands off to the local tier, it finds the last chunk it delivered is not on the new timeline, and the consumer's connection is closed with `remote_tier_timeline_changed` so that the client resubscribes. The log reports `the last chunk it delivered ... is not on the timeline of the refreshed manifest` or `... is not on the local log's timeline`.
 
 **Detection.** Logs on the writer node when the replica reader starts. When the manifest shares a prefix with the leader's timeline, its tail is cut:
 
