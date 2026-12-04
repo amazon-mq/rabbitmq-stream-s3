@@ -18,7 +18,7 @@ The models target five numbered global invariants of the tiered-storage design, 
 | lifecycle | per-node replica state is released when a reader exits | `manifest-replica-lifecycle` |
 | stream deletion | a deleted stream's objects are reclaimed and a live stream is never reaped | `delete-stream-anchor` |
 | foundation | epoch monotonicity and split-brain safety | `writer-fencing` |
-| timeline | after a leader change the manifest follows the leader's timeline, and reconciliation removes only chunks that are not on it | `timeline-reconciliation` |
+| timeline | after a leader change the manifest follows the leader's timeline, and reconciliation removes only chunks that are not on it; a truncation never leaves a dangling reference, readers never skip or mix timelines, and local retention never leaves a committed chunk below a quorum and untiered | `timeline-reconciliation`, `timeline-truncation` |
 
 The foundation row is the mechanism the others assume: `writer-fencing` proves the committed epoch is monotonic, which is what the `gc-reset` epoch axis and the durability guards rely on.
 
@@ -75,6 +75,10 @@ The per-node manifest replica's lifecycle: registration and cleanup when a reade
 ### `timeline-reconciliation`
 
 The leader-change seam: reconciling the committed manifest with a new leader's local log under the rules of `osiris_log:truncate_to/4`, with crashes that lose unsynced chunks, wiped members, and elections that follow `select_leader/2`. Verifies that the manifest only holds chunks on the leader's timeline and that reconciliation removes only chunks that are not on it. Proves three guards load-bearing: the timeline check that replaces opening the data reader with `empty`, the local retention gate on a new leader, and a fencing manifest write on a `MATCH`. Surfaces a gap without any fault: local retention must keep the segment that holds the manifest's last chunk, or `truncate_to/4` resets a valid manifest. Reachability witnesses show which outcomes each fault class can produce. See [`timeline-reconciliation/README.md`](timeline-reconciliation/README.md).
+
+### `timeline-truncation`
+
+The companion to `timeline-reconciliation`: carrying out a truncation once it is decided, from one fixed divergence. Covers the rewrite of a fragment and group that span the cut, deletes after the commit, replica caches that lag, manifest-driven local retention on the leader and on replicas, and a remote reader on another node that meets 404s and hands off to its local log. Proves six guards load-bearing: deleting after the commit, rewriting the spanning fragment, the epoch check in replica retention, the check on a 404 (the current code skips data) and its epoch comparison (without it, a reader mixes timelines inside the remote tier), and the epoch check at the handoff to the local log (the current code mixes timelines). See [`timeline-truncation/README.md`](timeline-truncation/README.md).
 
 ## Running
 
