@@ -75,8 +75,8 @@
 -define(INDEX_RECORD(Offset, Timestamp, FragmentFilePos), <<
     Offset:64/unsigned,
     Timestamp:64/signed,
-    %% Absolute position in the fragment file of the chunk (includes the
-    %% fragment header).
+    %% Position of the chunk in the fragment object's data, that is,
+    %% relative to the end of the 8-byte fragment header.
     FragmentFilePos:32/unsigned
 >>).
 %% offset (8) + timestamp (8) + segment file pos (4) = 20.
