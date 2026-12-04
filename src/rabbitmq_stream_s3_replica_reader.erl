@@ -1705,7 +1705,7 @@ drain(
         core = Core0
     } = State
 ) ->
-    case osiris_log:read_header(Log0) of
+    case read_committed_header(Log0) of
         {ok, Header, Log1} ->
             SegFile = osiris_log:get_current_file(Log1),
             SegOffset = rabbitmq_stream_s3:segment_file_offset(SegFile),
@@ -1759,6 +1759,16 @@ drain(
         {error, Reason} ->
             ?LOG_ERROR("Read error for stream ~ts: ~p", [StreamId, Reason]),
             State
+    end.
+
+-spec read_committed_header(osiris_log:state()) ->
+    {ok, osiris_log:header_map(), osiris_log:state()}
+    | {end_of_stream, osiris_log:state()}
+    | {error, term()}.
+read_committed_header(Log) ->
+    case osiris_log:committed_chunk_id(Log) >= osiris_log:next_offset(Log) of
+        true -> osiris_log:read_header(Log);
+        false -> {end_of_stream, Log}
     end.
 
 %% ------------------------------------------------------------------

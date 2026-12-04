@@ -104,6 +104,7 @@ groups() ->
         ]},
         {with_replica, [], [
             replication_happy_path,
+            uploads_only_committed_chunks,
             replication_survives_reader_restart,
             reconcile_recovers_replica_after_cache_restart
         ]}
@@ -1520,6 +1521,47 @@ replication_happy_path(Config) ->
 
     %% Replica has reclaimed uploaded segments (only current segment remains).
     ?awaitMatch([_], list_segment_offsets(Config, ReplicaNode), 1000).
+
+uploads_only_committed_chunks(Config) ->
+    %% With one replica, the commit offset needs both nodes. Suspending the
+    %% replica stops commits while the writer keeps appending, so the reader
+    %% must not drain the uncommitted chunks.
+    StreamId = ?config(stream_id, Config),
+    ReplicaNode = ?config(replica_node, Config),
+
+    {Writer, [ReplicaPid]} = start_cluster(
+        Config, [ReplicaNode], #{max_segment_size_bytes => 500}, #{fragment_target_size => 1000}
+    ),
+    Record = binary:copy(<<"R">>, 300),
+
+    ok = osiris:write(Writer, undefined, 0, Record),
+    receive
+        {osiris_written, _, _, _} -> ok
+    after 1000 ->
+        ct:fail(replication_pipeline_not_ready)
+    end,
+    ?awaitMatch(D when D > 0, stream_counter(Config, bytes_drained_total), 1000),
+    Drained = stream_counter(Config, bytes_drained_total),
+
+    ok = sys:suspend(ReplicaPid),
+    try
+        [osiris:write(Writer, undefined, I, Record) || I <- lists:seq(1, 10)],
+        flush_writer(Writer),
+
+        %% Wake the reader as a commit notification would, then use a call as
+        %% a barrier so that the drain has completed before asserting.
+        Reader = rabbitmq_stream_s3_registry:whereis_name({StreamId, node()}),
+        Reader ! {osiris_offset, StreamId, 0},
+        _ = sys:get_state(Reader),
+        ?assertEqual(Drained, stream_counter(Config, bytes_drained_total)),
+        ?assertEqual([], list_fragment_offsets(Config))
+    after
+        ok = sys:resume(ReplicaPid)
+    end,
+
+    %% Once committed, the chunks are uploaded.
+    ok = await_offset(StreamId, 5),
+    ?assertNotEqual([], list_fragment_offsets(Config)).
 
 replication_survives_reader_restart(Config) ->
     %% A writer-side replica reader that crashes is respawned by its supervisor
