@@ -2,8 +2,14 @@
    tier handoff in `rabbitmq_stream_s3_log_reader`), reading from offset 0.
 
    It takes the manifest from its node's cache, walks it entry by entry,
-   fetches groups and fragments, and delivers chunks in order. At the end of
-   the manifest it hands off to the node's local log.
+   fetches groups and fragments, and delivers chunks in order. When it reaches
+   the end of the manifest, it refreshes the manifest from the cache, as the
+   real reader does when its iterator is exhausted, and continues if the
+   manifest has grown. Otherwise it hands off to the node's local log.
+
+   With `readerEpochOnExhausted`, that refresh checks the last delivered chunk
+   against the refreshed manifest's epoch history and fails if it is not on
+   that timeline.
 
    On a 404, the current code refreshes the manifest from the cache and skips
    every fragment that starts at or below the missing one. With
@@ -45,7 +51,16 @@ machine Reader {
       while (stepsLeft > 0) {
         stepsLeft = stepsLeft - 1;
         if (pos >= m.n) {
-          goto Handoff;
+          /* The iterator is exhausted: refresh from the cache and continue
+             if the manifest has grown, otherwise hand off. */
+          ReadCache();
+          if (cfg.readerEpochOnExhausted && hasLast && !OnEpochList(m.epochs, last)) {
+            goto Failed;
+          }
+          if (pos >= m.n) {
+            goto Handoff;
+          }
+          announce eReaderExtended;
         }
         i = Covering(m.entries, pos);
         e = m.entries[i];

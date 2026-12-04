@@ -854,9 +854,10 @@ jobs:
           expect_failure() {
             local tc="$1"
             local message="$2"
+            shift 2
             rm -rf PCheckerOutput/
             echo "::group::$tc (expect: $message)"
-            if p check -tc "$tc" -i 50000; then
+            if p check -tc "$tc" -i 50000 "$@"; then
               echo "ERROR: $tc passed, but it must fail with: $message"
               exit 1
             fi
@@ -876,13 +877,17 @@ jobs:
           expect_failure tcNoReplicaRetentionCheck 'QuorumOrTiered violated'
           # The current 404 handling skips data.
           expect_failure tcSkipOn404 'skipping data'
-          # Continuing after a 404 without comparing epochs mixes timelines
-          # inside the remote tier, where the handoff check cannot see it.
-          expect_failure tcNoEpochOn404 'the reader mixed timelines'
+          # Continuing on a refreshed manifest without comparing epochs mixes
+          # timelines inside the remote tier, where the handoff check cannot
+          # see it: after a 404, and at the end of the manifest. Both need a
+          # delayed sync, so use PCT.
+          expect_failure tcNoEpochOn404 'the reader mixed timelines' --sch-pct 10
+          expect_failure tcNoEpochOnExhausted 'the reader mixed timelines' --sch-pct 10
           # The current handoff to the local log mixes timelines.
           expect_failure tcNoHandoffCheck 'the reader mixed timelines'
           # tcDesign reaches each of these paths, so it is not vacuous.
           expect_failure tcReach404 'Witness: the reader hit a 404'
           expect_failure tcReachReaderFailed 'Witness: the reader failed'
           expect_failure tcReachRecovered404 'Witness: the reader recovered from a 404'
+          expect_failure tcReachExtended 'Witness: the reader continued on a refreshed manifest'
           expect_failure tcReachReplicaTrim 'Witness: replica'

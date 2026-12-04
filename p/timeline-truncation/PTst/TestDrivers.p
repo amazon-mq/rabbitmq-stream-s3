@@ -6,7 +6,7 @@ fun Design(): Config {
   return (deleteAfterCommit = true, rewriteSpanning = true,
           leaderEpochCheck = true, replicaEpochCheck = true,
           readerCheckOn404 = true, readerEpochOn404 = true,
-          readerCheckOnHandoff = true, steps = 12);
+          readerEpochOnExhausted = true, readerCheckOnHandoff = true, steps = 12);
 }
 
 fun OldManifest(): Manifest {
@@ -76,6 +76,12 @@ machine DriverNoEpochOn404 {
   start state Init { entry { var c: Config; c = Design(); c.readerEpochOn404 = false; Start(c); } }
 }
 
+/* Continue on a manifest refreshed at the end of the old one without
+   comparing epochs. */
+machine DriverNoEpochOnExhausted {
+  start state Init { entry { var c: Config; c = Design(); c.readerEpochOnExhausted = false; Start(c); } }
+}
+
 machine DriverNoHandoffCheck {
   start state Init { entry { var c: Config; c = Design(); c.readerCheckOnHandoff = false; Start(c); } }
 }
@@ -103,6 +109,9 @@ test tcSkipOn404 [main = DriverSkipOn404]:
 test tcNoEpochOn404 [main = DriverNoEpochOn404]:
   assert ReaderConsistency in (union System, { DriverNoEpochOn404 });
 
+test tcNoEpochOnExhausted [main = DriverNoEpochOnExhausted]:
+  assert ReaderConsistency in (union System, { DriverNoEpochOnExhausted });
+
 test tcNoHandoffCheck [main = DriverNoHandoffCheck]:
   assert ReaderConsistency in (union System, { DriverNoHandoffCheck });
 
@@ -117,6 +126,9 @@ test tcReachReaderFailed [main = DriverDesign]:
 
 test tcReachRecovered404 [main = DriverDesign]:
   assert WitnessRecovered404 in (union System, { DriverDesign });
+
+test tcReachExtended [main = DriverDesign]:
+  assert WitnessExtended in (union System, { DriverDesign });
 
 test tcReachReplicaTrim [main = DriverDesign]:
   assert WitnessReplicaTrim in (union System, { DriverDesign });
