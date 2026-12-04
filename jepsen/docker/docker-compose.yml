@@ -52,8 +52,10 @@ services:
   n5: {<<: *node, hostname: n5, container_name: n5}
 
   minio:
-    # Pinned by digest for supply-chain reproducibility (was minio/minio:latest).
-    image: minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    # Upstream no longer publishes MinIO images, so this is the pgsty community
+    # build (RELEASE.2026-08-04T00-00-00Z), pinned by digest for supply-chain
+    # reproducibility.
+    image: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
     environment:
       MINIO_ROOT_USER: jepsenjepsen
       MINIO_ROOT_PASSWORD: jepsenjepsenjepsen
@@ -93,8 +95,9 @@ services:
     # comes from MC_HOST_j, and we talk path-style to minio:443 with --insecure
     # (the cert is for *.s3.jepsen.local, not "minio"). restart: on-failure
     # retries until MinIO is accepting connections, then exits 0.
-    # Pinned by digest (was minio/mc:latest).
-    image: minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
+    # The pgsty community build of mc (RELEASE.2026-11-12T00-00-00Z), pinned by
+    # digest.
+    image: pgsty/mc@sha256:b532278b7a3747dbab6fe45eebb40a653efa704e6758e24e9d9ec54fc96c1800
     environment:
       MC_HOST_j: "https://jepsenjepsen:jepsenjepsenjepsen@minio:443"
     entrypoint: ["mc"]

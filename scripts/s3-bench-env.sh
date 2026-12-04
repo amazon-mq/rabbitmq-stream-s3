@@ -23,7 +23,7 @@ NET=s3bench
 MINIO=s3bench-minio
 BUCKET=jepsen
 REGION=jepsen
-MINIO_IMAGE="${S3_BENCH_MINIO:-quay.io/minio/minio:latest}"
+MINIO_IMAGE="${S3_BENCH_MINIO:-docker.io/pgsty/minio:latest}"
 
 # Published to the host. The harness has this hardcoded; keep them in step.
 S3_PORT=19000
