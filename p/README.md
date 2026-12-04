@@ -6,7 +6,7 @@ Models are built one seam at a time. A model is only trusted once it reproduces 
 
 ## Invariant coverage
 
-The models target five numbered global invariants of the tiered-storage design, plus supporting lifecycle, stream-deletion, and foundation properties:
+The models target five numbered global invariants of the tiered-storage design, plus supporting lifecycle, stream-deletion, foundation, and timeline properties:
 
 | Invariant | Property | Models |
 | --- | --- | --- |
@@ -18,6 +18,7 @@ The models target five numbered global invariants of the tiered-storage design, 
 | lifecycle | per-node replica state is released when a reader exits | `manifest-replica-lifecycle` |
 | stream deletion | a deleted stream's objects are reclaimed and a live stream is never reaped | `delete-stream-anchor` |
 | foundation | epoch monotonicity and split-brain safety | `writer-fencing` |
+| timeline | after a leader change the manifest follows the leader's timeline, and reconciliation removes only chunks that are not on it | `timeline-reconciliation` |
 
 The foundation row is the mechanism the others assume: `writer-fencing` proves the committed epoch is monotonic, which is what the `gc-reset` epoch axis and the durability guards rely on.
 
@@ -70,6 +71,10 @@ The GC reclamation seam: the reaper tolerates partial-batch `DeleteObjects` fail
 ### `manifest-replica-lifecycle`
 
 The per-node manifest replica's lifecycle: registration and cleanup when a reader (osiris member) exits, verifying the design behind commit `cc50092`. osiris has no terminate hook, so the replica monitors the registering member and releases its context, gap sequence, and cached row on `'DOWN'`. Proves three shipped guards load-bearing (the member-`DOWN` cleanup, `is_stale_sync`, and the re-registration monitor repoint) plus a `hot`-state convergence property. Surfaces a gap the single-axis view misses: a sync that arrives after the `DOWN` re-strands a cache row with no monitor to reclaim it. Models a proposed `syncRequiresContext` guard (A2) and a resync-on-register guard (A1') that together close it. See [`manifest-replica-lifecycle/README.md`](manifest-replica-lifecycle/README.md).
+
+### `timeline-reconciliation`
+
+The leader-change seam: reconciling the committed manifest with a new leader's local log under the rules of `osiris_log:truncate_to/4`, with crashes that lose unsynced chunks, wiped members, and elections that follow `select_leader/2`. Verifies that the manifest only holds chunks on the leader's timeline and that reconciliation removes only chunks that are not on it. Proves three guards load-bearing: the timeline check that replaces opening the data reader with `empty`, the local retention gate on a new leader, and a fencing manifest write on a `MATCH`. Surfaces a gap without any fault: local retention must keep the segment that holds the manifest's last chunk, or `truncate_to/4` resets a valid manifest. Reachability witnesses show which outcomes each fault class can produce. See [`timeline-reconciliation/README.md`](timeline-reconciliation/README.md).
 
 ## Running
 

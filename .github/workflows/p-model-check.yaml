@@ -38,6 +38,7 @@ jobs:
       tier_routing: ${{ steps.filter.outputs.tier_routing }}
       writer_fencing: ${{ steps.filter.outputs.writer_fencing }}
       manifest_replica_lifecycle: ${{ steps.filter.outputs.manifest_replica_lifecycle }}
+      timeline_reconciliation: ${{ steps.filter.outputs.timeline_reconciliation }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,6 +84,8 @@ jobs:
           echo "$CHANGED" | grep -q '^p/writer-fencing/' && echo "writer_fencing=true" >> "$GITHUB_OUTPUT" || true
           echo "manifest_replica_lifecycle=false" >> "$GITHUB_OUTPUT"
           echo "$CHANGED" | grep -q '^p/manifest-replica-lifecycle/' && echo "manifest_replica_lifecycle=true" >> "$GITHUB_OUTPUT" || true
+          echo "timeline_reconciliation=false" >> "$GITHUB_OUTPUT"
+          echo "$CHANGED" | grep -q '^p/timeline-reconciliation/' && echo "timeline_reconciliation=true" >> "$GITHUB_OUTPUT" || true
           if echo "$CHANGED" | grep -q '^\.github/workflows/p-model-check\.yaml'; then
             echo "gc_reset=true" >> "$GITHUB_OUTPUT"
             echo "gc_reset_multinode=true" >> "$GITHUB_OUTPUT"
@@ -96,6 +99,7 @@ jobs:
             echo "tier_routing=true" >> "$GITHUB_OUTPUT"
             echo "writer_fencing=true" >> "$GITHUB_OUTPUT"
             echo "manifest_replica_lifecycle=true" >> "$GITHUB_OUTPUT"
+            echo "timeline_reconciliation=true" >> "$GITHUB_OUTPUT"
           fi
 
   gc-reset:
@@ -739,3 +743,74 @@ jobs:
           fi
           echo "Gate satisfied: the fence-removed model regresses the committed epoch."
           echo "::endgroup::"
+
+  timeline-reconciliation:
+    needs: changes
+    if: needs.changes.outputs.timeline_reconciliation == 'true' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install the P checker
+        run: |
+          dotnet tool install --global P --version 3.1.0 --configfile "$GITHUB_WORKSPACE/p/NuGet.config"
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Compile
+        run: |
+          cd p/timeline-reconciliation
+          p compile
+      - name: Tests that must hold
+        run: |
+          cd p/timeline-reconciliation
+          for tc in tcDesign tcDesignCrashTail tcDesignWipeTail tcDesignBelowFloor \
+              tcNoFaultsOnlyMatch tcRetentionGate tcFence; do
+            echo "::group::$tc (expect hold)"
+            p check -tc "$tc" -i 5000
+            echo "::endgroup::"
+            # PCT surfaces rare interleavings the random strategy misses.
+            echo "::group::$tc (expect hold, PCT)"
+            p check -tc "$tc" --sch-pct 10 -i 5000
+            echo "::endgroup::"
+          done
+      - name: Validation gates and reachability witnesses
+        run: |
+          cd p/timeline-reconciliation
+          # Each run stops at its first bug, so a large budget costs time only
+          # when a gate stops reproducing. Some need thousands of schedules.
+          expect_failure() {
+            local tc="$1"
+            local message="$2"
+            shift 2
+            rm -rf PCheckerOutput/
+            echo "::group::$tc (expect: $message)"
+            if p check -tc "$tc" -i 50000 "$@"; then
+              echo "ERROR: $tc passed, but it must fail with: $message"
+              exit 1
+            fi
+            if ! grep -rqF "$message" PCheckerOutput/BugFinding/; then
+              echo "ERROR: $tc failed, but not with: $message"
+              exit 1
+            fi
+            echo "Expected failure reproduced: $message"
+            echo "::endgroup::"
+          }
+          # Uploading uncommitted chunks diverges from the next leader without faults.
+          expect_failure tcUploadUncommitted 'OnlyMatch violated: reconciliation reached outcome RESET without faults'
+          # Opening the data reader with `empty` keeps chunks from another timeline.
+          expect_failure tcPrevEmpty 'Agreement violated'
+          # The current reset discards chunks that are on the leader's timeline.
+          expect_failure tcPrevEmptyOverDelete 'NoExtraLoss violated'
+          # Local retention before reconciliation trims the new leader's only copy.
+          expect_failure tcNoRetentionGate 'LeaderTrimSafety violated'
+          # Without a fencing write on MATCH, a deposed reader's commit lands
+          # after reconciliation. It needs a delayed write, so use PCT.
+          expect_failure tcNoFence 'LeaderTrimSafety violated' --sch-pct 10
+          # Which outcomes each fault class can reach. The scripted setups also
+          # show that the tcDesign* runs that must hold are not vacuous.
+          expect_failure tcReachTruncateCrash 'Witness: reconciliation reached outcome TRUNCATE'
+          expect_failure tcReachResetCrash 'Witness: reconciliation reached outcome RESET'
+          expect_failure tcReachTruncateWipe 'Witness: reconciliation reached outcome TRUNCATE'
+          expect_failure tcReachResetWipe 'Witness: reconciliation reached outcome RESET'
+          expect_failure tcReachResetBelowFloor 'Witness: reconciliation reached outcome RESET'
