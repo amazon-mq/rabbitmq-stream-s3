@@ -30,6 +30,7 @@ testable without mocks or timing.
     tick/2,
     await_offset/3,
     carry_waiters/2,
+    waiters/1,
     retention_started/1,
     retention_complete/2,
     retention_failed/2
@@ -457,6 +458,11 @@ await_offset(Offset, From, #state{last_persisted_manifest = Committed} = State) 
         false ->
             {State#state{waiters = [{Offset, From} | State#state.waiters]}, []}
     end.
+
+-doc "The `await_offset` callers waiting on this core, oldest first.".
+-spec waiters(state()) -> [{osiris:offset(), gen_server:from()}].
+waiters(#state{waiters = Waiters}) ->
+    lists:reverse(Waiters).
 
 -doc """
 Carry `await_offset` waiters from a discarded core into a freshly built one.
