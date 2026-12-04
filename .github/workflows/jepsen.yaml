@@ -50,8 +50,9 @@ jobs:
       fail-fast: false
       matrix:
         rmq-version: ['streams-tiered-storage']
-        # One job per scenario: storage-tier faults, writer fencing, and
-        # manifest-replica cache consistency under an S3 outage plus leader churn.
+        # One job per scenario: storage-tier faults, writer fencing,
+        # manifest-replica cache consistency under an S3 outage plus leader churn,
+        # and uploads past the commit offset.
         # final-read-tier is a coverage knob, not a fault: 's3' forces the final
         # reads off the local tier (so the tiering checker asserts reads were
         # served from S3), 'local' leaves them local.
@@ -62,6 +63,8 @@ jobs:
             final-read-tier: 's3'
           - faults: 's3-outage,leader-move'
             final-read-tier: 'local'
+          - faults: 'split-commit'
+            final-read-tier: 's3'
         include:
           - rmq-version: 'streams-tiered-storage'
             otp-version: 27
