@@ -14,7 +14,7 @@ The models target five numbered global invariants of the tiered-storage design, 
 | INV#2 | no dangling reference (GC never deletes a live object) | `gc-reset`, `gc-leading-group`, `gc-reset-leading-group`, `gc-reset-multinode`, `gc-decision` |
 | INV#3 | no unbounded leak (liveness) | `orphan-leak`, `trimmed-segment`, `manifest-replica-lifecycle` |
 | INV#4 | tier resolution total and gap-free | `read-resolution`, `tier-routing` |
-| INV#5 | monotonic frontier except a labeled reset | `gc-reset`, `gc-reset-leading-group`, `gc-reset-multinode` |
+| INV#5 | monotonic frontier except a labeled reset (a truncation after a leader change lowers only the next offset) | `gc-reset`, `gc-reset-leading-group`, `gc-reset-multinode` |
 | lifecycle | per-node replica state is released when a reader exits | `manifest-replica-lifecycle` |
 | stream deletion | a deleted stream's objects are reclaimed and a live stream is never reaped | `delete-stream-anchor` |
 | foundation | epoch monotonicity and split-brain safety | `writer-fencing` |
@@ -26,7 +26,7 @@ The foundation row is the mechanism the others assume: `writer-fencing` proves t
 
 ### `gc-reset`
 
-The durability seam: orphan GC versus a remote-tier-ahead manifest reset. Verifies that the `still_dangling/1` guard in `rabbitmq_stream_s3_gc` prevents the sweep from deleting a live fragment that a concurrent reset re-tiered below the sweep's snapshot floor. See [`gc-reset/README.md`](gc-reset/README.md).
+The durability seam: orphan GC versus a manifest reset that lowers the floor after a leader change. Verifies that the `still_dangling/1` guard in `rabbitmq_stream_s3_gc` prevents the sweep from deleting a live fragment that a concurrent reset re-tiered below the sweep's snapshot floor. See [`gc-reset/README.md`](gc-reset/README.md).
 
 ### `gc-reset-multinode`
 
@@ -34,7 +34,7 @@ The cross-node companion to `gc-reset`. The single-node model collapses every no
 
 ### `gc-reset-leading-group`
 
-The three-way interaction neither sibling exercises: a group finding flowing through `still_dangling/1`'s offset-only re-check across a remote-tier-ahead reset that installed a new leading group below the live floor. Verifies that the offset-only re-check must re-derive the leading-group carve-out from the live manifest. See [`gc-reset-leading-group/README.md`](gc-reset-leading-group/README.md).
+The three-way interaction neither sibling exercises: a group finding flowing through `still_dangling/1`'s offset-only re-check across a reset after a leader change that installed a new leading group below the live floor. Verifies that the offset-only re-check must re-derive the leading-group carve-out from the live manifest. See [`gc-reset-leading-group/README.md`](gc-reset-leading-group/README.md).
 
 ### `gc-leading-group`
 

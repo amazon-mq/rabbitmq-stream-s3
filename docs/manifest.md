@@ -267,11 +267,19 @@ The root records, for each epoch, the ID of the last chunk the manifest holds in
 
 One case departs from Osiris: when the leader's log starts at the manifest's `next_offset`, in the epoch of the manifest's last chunk, the manifest matches, because one writer wrote both and the manifest is a prefix of the leader's log. Osiris resets a replica's log there, because the leader no longer holds the chunk that shows the overlap.
 
-A manifest that holds no chunk can keep the history of the chunks retention or a reset removed, and the last of them ends at `next_offset`. When the leader's log holds that chunk's offset, the manifest matches if the chunk is on the leader's timeline and resets otherwise. Without that, it matches when its `next_offset` is the leader's first or next offset, unless the leader's log starts in an epoch older than the history's last, and resets otherwise, because another offset may not be a chunk boundary on the leader's timeline. The replica reader does not call `reconcile/3` yet.
+A manifest that holds no chunk can keep the history of the chunks retention or a reset removed, and the last of them ends at `next_offset`. When the leader's log holds that chunk's offset, the manifest matches if the chunk is on the leader's timeline and resets otherwise. Without that, it matches when its `next_offset` is the leader's first or next offset, unless the leader's log starts in an epoch older than the history's last, and resets otherwise, because another offset may not be a chunk boundary on the leader's timeline. The replica reader calls `reconcile/3` when it starts (see [Resolving the manifest](#resolving-the-manifest)).
 
 ### Resolving the manifest
 
-When a writer starts up for a stream, the remote replica reader downloads the manifest root from the remote tier to determine what local data needs to be uploaded. It compares the manifest's `next_offset` against the local log to determine where to begin uploading. If the remote tier is ahead of the local log (due to an epoch change or data directory reset), the remote replica reader truncates the manifest to match the local log.
+When a writer starts up for a stream, the remote replica reader downloads the manifest root from the remote tier and reconciles it with the writer's local log before uploading anything. It reads the log's range and epoch history with `osiris_writer:overview/1` and decides with `rabbitmq_stream_s3_timeline:reconcile/3` (see [Epoch history](#epoch-history)):
+
+- `match`: the manifest is kept, and the data reader opens at `next_offset` with the manifest's last chunk as the previous chunk, so Osiris checks it against the log again
+- `{truncate, ChunkId}`: `rabbitmq_stream_s3_truncation` cuts the manifest after the chunk. Entries after it are dropped, a fragment that spans the cut is replaced by a new object holding its prefix (a ranged GET of the old object's header and kept chunks, followed by the first index records), and every group that holds that fragment is replaced by a new group object
+- `reset`: the manifest is replaced by an empty manifest at the local log's first offset. When the local log starts after `next_offset`, local retention deleted data that was never uploaded, and the objects below the new floor are left to GC. Otherwise the manifest shares no chunk with the leader, and every object of the discarded manifest is deleted
+
+The reader then commits the result in its own epoch, even after a `match`, so that a deposed reader's commit that was in flight during the election cannot land after it. Only after that commit does the manifest reach this node's cache and the replicas, and the dropped and replaced objects are deleted. A stream that never committed a manifest is not committed here, because a root written before the first fragment would precede the stream's anchor.
+
+A truncation is logged at WARNING with both epoch histories and counted by `timeline_truncations`. A reset that shares no chunk is logged at WARNING and counted by `remote_tier_ahead_recoveries`, and a local-ahead reset is logged at INFO and counted by `local_log_ahead_recoveries`.
 
 ## Concurrency control
 

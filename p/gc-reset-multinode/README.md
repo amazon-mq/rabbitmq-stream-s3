@@ -13,7 +13,7 @@ Nothing ties the cached floor's freshness to the committed epoch. The replica ca
 
 An operator CLI delete sweep (`stream_s3_gc --mode delete`, the `run/1` path) can target such a lagging node:
 
-1. A remote-tier-ahead reset commits: epoch `1` to `2`, floor `1000` to `850`, and a live fragment is re-tiered as `(850, uid 2)`
+1. A reset after a leader change (the manifest shares no chunk with the leader's log) commits: epoch `1` to `2`, floor `1000` to `850`, and a live fragment is re-tiered as `(850, uid 2)`
 2. The reset's sync to the target node is dropped, so its cache still says floor `1000`, epoch `1`
 3. The sweep reads committed epoch `2` (quorum) but floor `1000` (stale cache), classifies `(850, uid 2)` as `below_first_offset`, and, because `still_dangling/1` re-reads the same stale cache, confirms and deletes a live object
 

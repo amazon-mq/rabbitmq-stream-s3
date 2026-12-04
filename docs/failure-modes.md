@@ -61,27 +61,36 @@ Both profiles apply equal jitter (the delay is uniformly distributed in `[delay/
 
 ---
 
-## Remote tier ahead of local (epoch change)
+## Remote tier diverged from the leader (epoch change)
 
-**Trigger.** The manifest references data from a previous timeline that no longer exists locally. Causes:
+**Trigger.** The manifest holds chunks that are not on the new leader's timeline. Causes:
 
-- A leader election truncated uncommitted data that the previous replica reader had already uploaded. See [epochs and elections](./concepts.md#epochs-and-elections).
-- A node's data directory was wiped and restarted.
+- A leader election after unsynced writes were lost on a majority in a hard crash. The previous replica reader had uploaded chunks that the new leader never had. See [epochs and elections](./concepts.md#epochs-and-elections).
+- Data was lost on a majority of members, for example data directories were wiped.
+- An operator forced an election from a lagging member after quorum loss.
 
-**Impact assessment.** The remote tier temporarily contains stale data. Consumers reading from the stale range may see data that is about to be removed. The plugin treats this as a manifest-side error to resolve, not a data-loss event for the local cluster.
+**Impact assessment.** The remote tier follows the leader's timeline the way the replicas' local logs do, so it never keeps data the cluster dropped and never loses data the cluster keeps. Consumers reading the removed range from the remote tier while it is removed may see data that the cluster no longer has.
 
-**Detection.** Logs on the writer node when the replica reader starts:
+**Detection.** Logs on the writer node when the replica reader starts. When the manifest shares a prefix with the leader's timeline, its tail is cut:
 
 ```
-~ts remote tier ahead of local log (manifest_next=M, local_first=N).
-Discarding remote manifest and restarting from the local log.
+~ts remote tier diverged from the leader's timeline: truncated the manifest's
+next offset from M to N and deleting K objects (manifest epochs [...], leader epochs [...])
 ```
 
-`rabbitmq_stream_s3_remote_tier_ahead_recoveries` increments. The manifest's `rabbitmq_stream_s3_manifest_next_offset` resets to the local log's first offset; it is a per-stream gauge, so read it on `/metrics/per-object`. (This is the inverse of the "Segment deleted before upload" case below, which fires `rabbitmq_stream_s3_local_log_ahead_recoveries`: there the local log's first offset is *ahead of* the manifest; here the manifest's next offset is *beyond* the local log's last offset.)
+`rabbitmq_stream_s3_timeline_truncations` increments. When the manifest shares no chunk with the leader's timeline, it is discarded:
+
+```
+~ts remote tier shares no chunk with the leader's timeline: discarded the
+manifest of [F, M), deleting K objects, and restarting from the local log at N
+(manifest epochs [...], leader epochs [...])
+```
+
+`rabbitmq_stream_s3_remote_tier_ahead_recoveries` increments. In both cases the per-stream gauge `rabbitmq_stream_s3_manifest_next_offset` drops; read it on `/metrics/per-object`. (A discard because the local log starts after the manifest is the "Segment deleted before upload" case below, which fires `rabbitmq_stream_s3_local_log_ahead_recoveries`.)
 
 **Mitigation.** None. The replica reader handles this automatically on startup.
 
-**Resolution.** The replica reader discards the remote manifest, deletes orphaned fragment objects in the background (an async `rabbitmq_stream_s3_gc` sweep that deletes only objects the new manifest no longer references, routed through the reaper), and resumes normal operation from the local log's first offset. The local log is always authoritative. One sub-case is intentionally left to the ordinary resolution retry rather than triggering a reset: a *completely empty* local log paired with a non-empty manifest, which is more often a transient writer-recovery state than a genuine timeline divergence, and resetting then would prematurely discard recoverable remote data.
+**Resolution.** The replica reader commits the reconciled manifest, deletes the objects it no longer references through the reaper, and resumes uploading from its new next offset. A fragment that spans the cut is replaced by a new object holding its prefix. An empty local log on the new leader is treated like any other log: the manifest shares no chunk with it and is discarded. A crash between the commit and the deletes leaves the objects in S3 until the stream's first offset passes them.
 
 ---
 
@@ -200,7 +209,7 @@ Committed data (offsets 76-100, confirmed to publishers) is lost. This requires 
 
 - After the partition heals, node A's log truncates to match the new epoch.
 - Stream offsets may appear to go backwards from a monitoring perspective.
-- The remote tier may be ahead of the local log, triggering "Remote tier ahead of local" handling.
+- The remote tier may hold chunks that are no longer on the leader's timeline, triggering "Remote tier diverged from the leader" handling.
 
 **Mitigation.** This cannot be mitigated after the fact. The data is gone from the local cluster.
 
@@ -210,7 +219,7 @@ Committed data (offsets 76-100, confirmed to publishers) is lost. This requires 
 - Data uploaded to S3 before the crash is safe. The remote tier is the durability floor for uploaded data.
 - Streams trade durability against power loss for throughput (no fsync). This is a property of the streaming subsystem, not specific to this plugin.
 
-**Resolution.** The cluster converges on the new timeline. The replica reader handles any "Remote tier ahead of local" scenario. Normal operation resumes.
+**Resolution.** The cluster converges on the new timeline. The replica reader cuts or discards any part of the remote tier that is not on it (see "Remote tier diverged from the leader"). Normal operation resumes.
 
 ---
 

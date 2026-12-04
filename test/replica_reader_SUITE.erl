@@ -42,6 +42,8 @@ have a way to form a barrier. To assert the results of retention we use the
     start_cluster/3,
     start_cluster/4,
     start_replica_reader/3,
+    reader_config/2,
+    read_all/1,
     flush_writer/1,
     seed_log/2,
     build_manifest/1,
@@ -79,7 +81,9 @@ groups() ->
             seed_log_uploads_deterministic,
             local_ahead_discards_manifest,
             upload_path_recovers_from_trimmed_segment,
-            remote_tier_ahead_discards_manifest,
+            reconciliation_fences_the_manifest,
+            reconciliation_truncates_a_divergent_tail,
+            reconciliation_resets_without_a_common_chunk,
             reconcile_reattaches_orphaned_writer,
             reconcile_reseeds_writer_cache_after_restart,
             stream_deletion_cleans_remote_tier,
@@ -848,41 +852,161 @@ upload_path_recovers_from_trimmed_segment(Config) ->
         5_000
     ).
 
-remote_tier_ahead_discards_manifest(Config) ->
-    StreamId = ?config(stream_id, Config),
-
-    %% Phase 1: seed a local log, upload, so the manifest reaches next_offset N.
-    #{next_offset := N} = seed_log(Config, [
-        {segment, [{chunk, #{records => 10, size => 600}}]},
-        {segment, [{chunk, #{records => 10, size => 600}}]}
+%% Six one-chunk segments in epoch 1, uploaded as fragments [0, 3) and [3, 6).
+%% The chunks are in one segment, so local retention keeps all of them, and a
+%% test can cut the local log after any of them.
+seed_two_fragments(Config) ->
+    #{next_offset := 6} = seed_log(Config, [
+        {segment, [{chunk, #{records => 1, size => 300}} || _ <- lists:seq(1, 6)]}
     ]),
-    Writer = start_writer(Config, #{}, #{fragment_target_size => 500}),
+    Writer = start_writer(Config, #{}, #{fragment_target_size => 700}),
     flush_writer(Writer),
-    await_offset(Config, N),
+    await_offset(Config, 6),
+    ?assertEqual([0, 3], list_fragment_offsets(Config)),
+    ok = osiris_writer:stop(?config(writer_cfg, Config)).
 
-    %% Phase 2: stop the reader and forge a manifest whose next_offset is far
-    %% beyond the local log's last offset, as a leader election or a
-    %% data-directory loss would leave it (the remote tier ahead of local).
-    %% Keep the committed revision so the reader trusts this cached manifest on
-    %% resolve.
-    ReaderPid = rabbitmq_stream_s3_registry:whereis_name({StreamId, node()}),
-    ok = rabbitmq_stream_s3_replica_reader_sup:stop_child(ReaderPid),
-    Manifest = rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId),
-    {ok, #{revision := Rev}} = rabbitmq_stream_s3_db:get(StreamId),
-    Ahead = Manifest#manifest{next_offset = N + 1000, revision = Rev},
-    ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Ahead),
-
-    %% Phase 3: restart the reader. It must discard the remote manifest and
-    %% restart from the local log's first offset, then re-tier the local log
-    %% back up to N - rather than wedging in a 1s retry_resolve loop with
-    %% next_offset pinned at N+1000 (the bug). Recovery resets next_offset below
-    %% the forged value and re-tiering brings it back to exactly N.
-    _ = start_replica_reader(Writer, Config, #{fragment_target_size => 500}),
+%% A new writer whose log is the same as the old one's matches the manifest, and
+%% still commits it in its own epoch, so a deposed reader cannot commit after.
+reconciliation_fences_the_manifest(Config) ->
+    StreamId = ?config(stream_id, Config),
+    seed_two_fragments(Config),
+    {ok, #{epoch := 1, revision := Rev}} = rabbitmq_stream_s3_db:get(StreamId),
+    _ = start_writer(Config, #{epoch => 2}, #{fragment_target_size => 700}),
+    ?awaitMatch({ok, #{epoch := 2}}, rabbitmq_stream_s3_db:get(StreamId), 5000),
+    {ok, #{revision := Rev2}} = rabbitmq_stream_s3_db:get(StreamId),
+    ?assertEqual(Rev + 1, Rev2),
     ?awaitMatch(
-        #manifest{next_offset = N},
-        rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId),
+        {#manifest{next_offset = 6, epochs = [{1, 5}]}, 2},
+        rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
         5000
-    ).
+    ),
+    ?assertEqual([0, 3], list_fragment_offsets(Config)).
+
+%% The new writer lost chunk 5, which the old writer uploaded, and writes its own
+%% chunks from offset 5 in epoch 2. The manifest is cut after chunk 4: fragment
+%% [3, 6) is replaced by its prefix [3, 5), and the new chunks follow it.
+reconciliation_truncates_a_divergent_tail(Config) ->
+    StreamId = ?config(stream_id, Config),
+    seed_two_fragments(Config),
+    [Old] = fragment_files(Config, 3),
+    {ok, OldObject} = file:read_file(Old),
+    truncate_local_log(Config, {1, 4}),
+
+    %% Small segments, so that once the new chunks are uploaded local retention
+    %% can drop the seeded segment and the read below goes to the remote tier.
+    Writer = start_writer(
+        Config, #{epoch => 2, max_segment_size_bytes => 500}, #{fragment_target_size => 700}
+    ),
+    ?awaitMatch(
+        {#manifest{next_offset = 5, epochs = [{1, 4}]}, 2},
+        rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+        5000
+    ),
+    %% The replaced fragment is deleted once the truncation is committed.
+    ?awaitMatch([_], fragment_files(Config, 3), 5000),
+    [New] = fragment_files(Config, 3),
+    ?assertNotEqual(Old, New),
+    {ok, NewObject} = file:read_file(New),
+    %% The new object is the old object's header and first two chunks, then the
+    %% first two index records. Index positions are relative to the end of the
+    %% header.
+    OldIndex = binary:part(
+        OldObject, byte_size(OldObject) - 3 * ?INDEX_RECORD_B, 3 * ?INDEX_RECORD_B
+    ),
+    <<3:64, _:64, _:32, 4:64, _:64, _:32, 5:64, _:64, Pos5:32>> = OldIndex,
+    ?assertEqual(
+        <<
+            (binary:part(OldObject, 0, ?SEGMENT_HEADER_B + Pos5))/binary,
+            (binary:part(OldIndex, 0, 2 * ?INDEX_RECORD_B))/binary
+        >>,
+        NewObject
+    ),
+
+    %% Tiering continues on the new timeline.
+    [
+        begin
+            osiris_writer:write(Writer, binary:copy(<<"n">>, 300)),
+            flush_writer(Writer)
+        end
+     || _ <- lists:seq(1, 3)
+    ],
+    await_offset(Config, 8),
+    ?assertMatch(
+        #manifest{epochs = [{1, 4}, {2, 7}]},
+        rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId)
+    ),
+    ?assertEqual([0, 3, 5], list_fragment_offsets(Config)),
+
+    %% A consumer reads both timelines' kept chunks back, the first ones from
+    %% the remote tier through the rewritten fragment.
+    ReaderCfg = reader_config(Writer, Config),
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 5000),
+    {ok, Reader} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
+    ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader)),
+    ?assertEqual(8, length(read_all(Reader))).
+
+%% The new writer lost its whole log, so the manifest shares no chunk with it.
+%% The manifest is discarded, its objects are deleted, and tiering restarts from
+%% the new log's first offset.
+reconciliation_resets_without_a_common_chunk(Config) ->
+    StreamId = ?config(stream_id, Config),
+    seed_two_fragments(Config),
+    WriterCfg = ?config(writer_cfg, Config),
+    ok = file:del_dir_r(filename:join(?config(osiris_dir, Config), maps:get(name, WriterCfg))),
+
+    Writer = start_writer(Config, #{epoch => 2}, #{fragment_target_size => 700}),
+    ?awaitMatch(
+        {#manifest{first_offset = 0, next_offset = 0, epochs = []}, 2},
+        rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+        5000
+    ),
+    ?awaitMatch([], list_fragment_offsets(Config), 5000),
+    [
+        begin
+            osiris_writer:write(Writer, binary:copy(<<"n">>, 300)),
+            flush_writer(Writer)
+        end
+     || _ <- lists:seq(1, 3)
+    ],
+    await_offset(Config, 3),
+    ?assertMatch(
+        #manifest{first_offset = 0, next_offset = 3, epochs = [{2, 2}]},
+        rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId)
+    ),
+    ?assertEqual([0], list_fragment_offsets(Config)).
+
+fragment_files(Config, Offset) ->
+    Pattern = filename:join([
+        ?config(remote_dir, Config),
+        "rabbitmq",
+        "stream",
+        binary_to_list(?config(stream_id, Config)),
+        "data",
+        "*.fragment"
+    ]),
+    [
+        F
+     || F <- filelib:wildcard(Pattern),
+        rabbitmq_stream_s3:fragment_key_offset(list_to_binary(F)) =:= Offset
+    ].
+
+%% Cut the stopped writer's log after a chunk, as Osiris truncates a replica's
+%% log to the leader's timeline.
+truncate_local_log(Config, {Epoch, ChunkId}) ->
+    WriterCfg = ?config(writer_cfg, Config),
+    Dir = filename:join(?config(osiris_dir, Config), maps:get(name, WriterCfg)),
+    Log = osiris_log:init_acceptor({0, ChunkId}, [{Epoch, ChunkId}], #{
+        dir => Dir,
+        name => maps:get(name, WriterCfg),
+        epoch => Epoch,
+        shared => osiris_log_shared:new(),
+        readers_counter_fun => fun(_) -> ok end,
+        %% Without the plugin's hooks: this is not a member starting.
+        log_hooks => undefined,
+        options => #{}
+    }),
+    ok = osiris_log:close(Log).
 
 reconcile_reattaches_orphaned_writer(Config) ->
     %% The writer-restart race (and a parked reader) leaves a live writer with no

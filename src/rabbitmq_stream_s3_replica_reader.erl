@@ -100,20 +100,21 @@ returned by the functional core module.
 -define(C_REMOTE_TIER_AHEAD_RECOVERIES, 24).
 -define(C_TRANSFER_RETRIES, 25).
 -define(C_NONTRANSIENT_TRANSFER_RETRIES, 26).
+-define(C_TIMELINE_TRUNCATIONS, 27).
 %% Counters above; gauges below. The macro ?NODE_COUNTERS filters by
 %% type, and seshat requires counter indexes to be 1..N sequential. Add
 %% new counters before this divider and renumber the gauges that follow.
--define(C_TRANSFERS_IN_FLIGHT, 27).
--define(C_LAST_PERSIST_TIMESTAMP_MS, 28).
--define(C_MANIFEST_FIRST_OFFSET, 29).
--define(C_MANIFEST_NEXT_OFFSET, 30).
--define(C_MANIFEST_FIRST_TIMESTAMP_MS, 31).
--define(C_REMOTE_BYTES, 32).
--define(C_REMOTE_MESSAGES, 33).
--define(C_BYTES_IN_ASSEMBLY, 34).
--define(C_BYTES_IN_TRANSFER, 35).
--define(C_BYTES_IN_PERSIST, 36).
--define(C_UPLOAD_STALLED_OFFSET, 37).
+-define(C_TRANSFERS_IN_FLIGHT, 28).
+-define(C_LAST_PERSIST_TIMESTAMP_MS, 29).
+-define(C_MANIFEST_FIRST_OFFSET, 30).
+-define(C_MANIFEST_NEXT_OFFSET, 31).
+-define(C_MANIFEST_FIRST_TIMESTAMP_MS, 32).
+-define(C_REMOTE_BYTES, 33).
+-define(C_REMOTE_MESSAGES, 34).
+-define(C_BYTES_IN_ASSEMBLY, 35).
+-define(C_BYTES_IN_TRANSFER, 36).
+-define(C_BYTES_IN_PERSIST, 37).
+-define(C_UPLOAD_STALLED_OFFSET, 38).
 
 -define(STREAM_COUNTERS, [
     {transfers_completed, ?C_TRANSFERS_COMPLETED, counter,
@@ -156,9 +157,8 @@ returned by the functional core module.
         "Times the replica reader discarded the remote manifest because the local log "
         "was ahead (e.g. local retention deleted un-uploaded data)"},
     {remote_tier_ahead_recoveries, ?C_REMOTE_TIER_AHEAD_RECOVERIES, counter,
-        "Times the replica reader discarded the remote manifest because the remote tier "
-        "was ahead of the local log (the manifest's next_offset was beyond the local "
-        "log's last offset after a leader election or data-directory loss)"},
+        "Times the replica reader discarded the remote manifest because no chunk in it "
+        "is on the leader's timeline (after a leader election or data-directory loss)"},
     {bytes_drained_total, ?C_BYTES_DRAINED, counter,
         "Cumulative bytes the replica reader has drained from osiris (sum of chunk "
         "byte sizes read via osiris_log:read_header)"},
@@ -180,6 +180,9 @@ returned by the functional core module.
         "(for example a checksum mismatch or an unexpected 4xx). The pipeline stalls "
         "at the offset until the fragment is durable, so a sustained non-zero rate "
         "means a stream's tiering is wedged."},
+    {timeline_truncations, ?C_TIMELINE_TRUNCATIONS, counter,
+        "Times the replica reader cut the tail of the remote manifest because it had "
+        "diverged from the leader's timeline"},
     {transfers_in_flight, ?C_TRANSFERS_IN_FLIGHT, gauge,
         "Fragments cut and submitted to the governor that have not yet completed"},
     {last_persist_timestamp_ms, ?C_LAST_PERSIST_TIMESTAMP_MS, gauge,
@@ -1437,16 +1440,7 @@ classify_object_result({error, Reason}, _Rev, Key) ->
 resolve_and_start(#state{cfg = #cfg{stream = StreamId}} = State0) ->
     case resolve_manifest(StreamId) of
         {ok, Manifest} ->
-            State1 = on_manifest_resolved(Manifest, State0),
-            {Core0, _Effects} = rabbitmq_stream_s3_replica_reader_core:init(
-                Manifest, State1#state.config
-            ),
-            %% Carry any await_offset waiters from the discarded core so a caller
-            %% blocked across the rebuild is not dropped without a reply.
-            {Core, WaiterEffects} = rabbitmq_stream_s3_replica_reader_core:carry_waiters(
-                State1#state.core, Core0
-            ),
-            start_reading(execute_effects(WaiterEffects, State1#state{core = Core}));
+            reconcile_and_start(Manifest, State0);
         {retry, Reason} ->
             %% Logged at WARNING (not ERROR) like the sibling init_data_reader
             %% retry in start_reading: this retries once a second, so a
@@ -1461,6 +1455,258 @@ resolve_and_start(#state{cfg = #cfg{stream = StreamId}} = State0) ->
             erlang:send_after(1000, self(), retry_resolve),
             State0
     end.
+
+%% Reconcile the resolved manifest with the leader's log, commit the result in
+%% this reader's epoch, and start reading from its next offset.
+%%
+%% The manifest follows the leader's timeline the way an Osiris replica's log
+%% does (see rabbitmq_stream_s3_timeline): a manifest on the timeline is kept, a
+%% divergent tail is cut, and a manifest that shares no chunk with the leader is
+%% discarded. The commit happens even when nothing changes. It fences off a
+%% deposed reader's commit that was in flight during the election, because the
+%% committed epoch is then this reader's. The node's cache and the replicas
+%% only receive the manifest after that commit, so a cached manifest in this
+%% epoch has always been reconciled.
+-spec reconcile_and_start(#manifest{}, #state{}) -> #state{}.
+reconcile_and_start(
+    Manifest0, #state{cfg = #cfg{stream = StreamId, writer_pid = WriterPid}} = State0
+) ->
+    case leader_overview(WriterPid) of
+        {ok, {LeaderRange, LeaderEpochs}} ->
+            Decision = rabbitmq_stream_s3_timeline:reconcile(
+                Manifest0, LeaderRange, LeaderEpochs
+            ),
+            case plan(Decision, Manifest0, LeaderRange, State0) of
+                {ok, Plan} ->
+                    fence_and_start(Plan, LeaderEpochs, State0);
+                {error, Reason} ->
+                    ?LOG_WARNING(
+                        "~ts could not reconcile its manifest with the leader's timeline (~p); "
+                        "retrying",
+                        [StreamId, Reason]
+                    ),
+                    erlang:send_after(1000, self(), retry_resolve),
+                    State0
+            end;
+        {error, no_process} ->
+            %% The writer is gone: its 'DOWN' stops this reader.
+            State0;
+        {error, Reason} ->
+            ?LOG_WARNING(
+                "~ts could not read the leader's log overview (~p); retrying", [StreamId, Reason]
+            ),
+            erlang:send_after(1000, self(), retry_resolve),
+            State0
+    end.
+
+leader_overview(WriterPid) ->
+    try
+        osiris_writer:overview(WriterPid)
+    catch
+        exit:Reason -> {error, Reason}
+    end.
+
+%% What reconciliation does to the manifest: the manifest to commit, the
+%% objects to delete once it is committed, and what kind of change it is.
+-spec plan(
+    rabbitmq_stream_s3_timeline:decision(),
+    #manifest{},
+    empty | {osiris:offset(), osiris:offset()},
+    #state{}
+) ->
+    {ok, #{
+        kind := match | truncate | local_ahead | timeline_reset,
+        manifest := #manifest{},
+        deletions := [#fragment_ref{} | #group_ref{}],
+        old := #manifest{}
+    }}
+    | {error, term()}.
+plan(match, Manifest, _LeaderRange, _State) ->
+    {ok, #{kind => match, manifest => Manifest, deletions => [], old => Manifest}};
+plan({truncate, ChunkId}, Manifest, _LeaderRange, #state{cfg = #cfg{stream = StreamId}}) ->
+    case rabbitmq_stream_s3_truncation:truncate(Manifest, ChunkId, truncation_io(StreamId)) of
+        {ok, #{manifest := Truncated, deletions := Deletions}} ->
+            {ok, #{
+                kind => truncate, manifest => Truncated, deletions => Deletions, old => Manifest
+            }};
+        {error, _} = Err ->
+            Err
+    end;
+plan(
+    reset,
+    #manifest{next_offset = NextOffset, revision = Revision} = Manifest,
+    LeaderRange,
+    #state{cfg = #cfg{stream = StreamId}}
+) ->
+    LocalFirst =
+        case LeaderRange of
+            empty -> 0;
+            {First, _} -> First
+        end,
+    Fresh = reset_manifest(LocalFirst, Revision),
+    case LocalFirst > NextOffset of
+        true ->
+            %% Local retention deleted data the remote tier never received. Every
+            %% object of the discarded manifest is below the new floor, where GC
+            %% reclaims it.
+            {ok, #{kind => local_ahead, manifest => Fresh, deletions => [], old => Manifest}};
+        false ->
+            %% The floor may move down, so the discarded manifest's objects can
+            %% be at or above it, where GC does not look. A reset is a truncation
+            %% of the whole manifest and deletes them.
+            %% A group that cannot be read would leave its children unlisted
+            %% and leaked, so the reset fails and is retried instead.
+            GetGroup = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+            Strict = fun(GroupRef) ->
+                case GetGroup(GroupRef) of
+                    {ok, _} = Ok -> Ok;
+                    {error, Reason} -> throw({group_fetch_failed, GroupRef, Reason})
+                end
+            end,
+            try rabbitmq_stream_s3_fragment_iterator:all_refs(Manifest, Strict) of
+                Refs ->
+                    {ok, #{
+                        kind => timeline_reset,
+                        manifest => Fresh,
+                        deletions => Refs,
+                        old => Manifest
+                    }}
+            catch
+                throw:{group_fetch_failed, _, _} = Reason ->
+                    {error, Reason}
+            end
+    end.
+
+truncation_io(StreamId) ->
+    #{
+        get_group => rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+        read_index => fun(#fragment_ref{size = Size} = Ref) ->
+            Key = rabbitmq_stream_s3:fragment_key(StreamId, Ref),
+            rabbitmq_stream_s3_api:get_range(Key, {?SEGMENT_HEADER_B + Size, undefined})
+        end,
+        write_prefix => fun(#fragment_ref{offset = Offset} = Ref, Length, IndexRecords) ->
+            Key = rabbitmq_stream_s3:fragment_key(StreamId, Ref),
+            maybe
+                {ok, Prefix} ?= rabbitmq_stream_s3_api:get_range(Key, {0, Length - 1}),
+                Uid = rabbitmq_stream_s3:uid(),
+                NewKey = rabbitmq_stream_s3:fragment_key(StreamId, Offset, Uid),
+                ok ?= rabbitmq_stream_s3_api:put(NewKey, <<Prefix/binary, IndexRecords/binary>>),
+                {ok, Uid}
+            end
+        end,
+        write_group => fun(Kind, Entries) -> do_upload_group(StreamId, Kind, Entries) end
+    }.
+
+%% Commit the reconciled manifest in this reader's epoch, delete what it no
+%% longer references, and start reading.
+%%
+%% A stream that never committed a manifest has no deposed commit to fence off
+%% and no objects to delete, and writing a root before the first fragment would
+%% put an object in the remote tier ahead of the stream's anchor. Its first
+%% persist commits instead, and conflicts if a deposed reader committed first.
+fence_and_start(
+    #{kind := Kind, manifest := Manifest1, deletions := Deletions, old := Old},
+    LeaderEpochs,
+    #state{cfg = #cfg{stream = StreamId, epoch = Epoch, reference = Reference}} = State0
+) ->
+    Commit =
+        case Old#manifest.revision of
+            0 ->
+                {ok, 0};
+            Revision ->
+                case do_commit(StreamId, Manifest1, Epoch, Reference, Revision) of
+                    {ok, _} = Ok ->
+                        inc(State0, ?C_ROOTS_CREATED, 1),
+                        Ok;
+                    {error, _} = Err ->
+                        Err
+                end
+        end,
+    case Commit of
+        {ok, NewRevision} ->
+            Manifest = Manifest1#manifest{revision = NewRevision},
+            on_reconciled(Kind, Old, Manifest, Deletions, LeaderEpochs, State0),
+            State1 = on_manifest_resolved(Manifest, State0),
+            ok = sync_all_replicas(Manifest, State1),
+            {Core0, _Effects} = rabbitmq_stream_s3_replica_reader_core:init(
+                Manifest, State1#state.config
+            ),
+            %% Carry any await_offset waiters from the discarded core so a caller
+            %% blocked across the rebuild is not dropped without a reply.
+            {Core, WaiterEffects} = rabbitmq_stream_s3_replica_reader_core:carry_waiters(
+                State1#state.core, Core0
+            ),
+            start_reading(execute_effects(WaiterEffects, State1#state{core = Core}));
+        {error, Reason} ->
+            %% A conflict means another reader committed: resolving again picks
+            %% up its manifest. The objects a truncation wrote are not referenced
+            %% and are left to leak.
+            ?LOG_WARNING(
+                "~ts could not commit its reconciled manifest (~p); retrying",
+                [StreamId, Reason]
+            ),
+            erlang:send_after(1000, self(), retry_resolve),
+            State0
+    end.
+
+on_reconciled(match, _Old, _New, [], _LeaderEpochs, _State) ->
+    ok;
+on_reconciled(
+    truncate,
+    #manifest{next_offset = OldNext, epochs = OldEpochs},
+    #manifest{next_offset = NewNext},
+    Deletions,
+    LeaderEpochs,
+    #state{cfg = #cfg{stream = StreamId}} = State
+) ->
+    ?LOG_WARNING(
+        "~ts remote tier diverged from the leader's timeline: truncated the manifest's "
+        "next offset from ~b to ~b and deleting ~b objects (manifest epochs ~w, leader "
+        "epochs ~w)",
+        [StreamId, OldNext, NewNext, length(Deletions), OldEpochs, LeaderEpochs]
+    ),
+    inc(State, ?C_TIMELINE_TRUNCATIONS, 1),
+    delete_refs(StreamId, Deletions);
+on_reconciled(
+    local_ahead,
+    #manifest{next_offset = OldNext},
+    #manifest{first_offset = LocalFirst},
+    [],
+    _LeaderEpochs,
+    #state{cfg = #cfg{stream = StreamId, epoch = Epoch}} = State
+) ->
+    %% Local retention deleted data the remote tier never received. Discard the
+    %% remote manifest (the data would have been retained there too) and restart
+    %% from the local log's first offset.
+    ?LOG_INFO(
+        "~ts local log ahead of manifest (local_first=~b, manifest_next=~b). "
+        "Discarding remote manifest and restarting.",
+        [StreamId, LocalFirst, OldNext]
+    ),
+    inc(State, ?C_LOCAL_LOG_AHEAD_RECOVERIES, 1),
+    gc_stream_async(StreamId, Epoch);
+on_reconciled(
+    timeline_reset,
+    #manifest{first_offset = OldFirst, next_offset = OldNext, epochs = OldEpochs},
+    #manifest{first_offset = LocalFirst},
+    Deletions,
+    LeaderEpochs,
+    #state{cfg = #cfg{stream = StreamId}} = State
+) ->
+    ?LOG_WARNING(
+        "~ts remote tier shares no chunk with the leader's timeline: discarded the "
+        "manifest of [~b, ~b), deleting ~b objects, and restarting from the local log "
+        "at ~b (manifest epochs ~w, leader epochs ~w)",
+        [StreamId, OldFirst, OldNext, length(Deletions), LocalFirst, OldEpochs, LeaderEpochs]
+    ),
+    inc(State, ?C_REMOTE_TIER_AHEAD_RECOVERIES, 1),
+    delete_refs(StreamId, Deletions).
+
+delete_refs(_StreamId, []) ->
+    ok;
+delete_refs(StreamId, Refs) ->
+    Keys = [rabbitmq_stream_s3:ref_key(StreamId, Ref) || Ref <- Refs],
+    rabbitmq_stream_s3_reaper:delete_objects(StreamId, Keys).
 
 %% Build the empty manifest the local-log-ahead recovery (the `reset` operation)
 %% installs at the local floor. first_offset = next_offset = LocalFirst so an
@@ -1521,7 +1767,18 @@ start_reading0(
     State1 = register_replicas(ReplicaNodes, State),
     osiris:register_offset_listener(WriterPid, StartOffset, ?OFFSET_FORMATTER),
     ?LOG_DEBUG("~ts start_reading start_offset=~b", [StreamId, StartOffset]),
-    try osiris_writer:init_data_reader(WriterPid, {StartOffset, empty}, #{}) of
+    %% Reconciliation put the manifest's last chunk on the leader's timeline.
+    %% Passing it makes the data reader check that again against the log it
+    %% opens.
+    Last =
+        case Manifest#manifest.epochs of
+            [] ->
+                empty;
+            Epochs ->
+                {LastEpoch, LastChunkId} = lists:last(Epochs),
+                {LastEpoch, LastChunkId, 0}
+        end,
+    try osiris_writer:init_data_reader(WriterPid, {StartOffset, Last}, #{}) of
         {ok, Log} ->
             Assembly = rabbitmq_stream_s3_fragment_assembly:new(TargetSize),
             drain(State1#state{log = Log, assembly = Assembly});
@@ -1537,30 +1794,9 @@ start_reading0(
             ),
             inc(State1, ?C_LOCAL_LOG_AHEAD_RECOVERIES, 1),
             restart_at_local_floor(LocalFirst, Manifest, State1);
-        {error, {offset_out_of_range, {LocalFirst, _LastOffset}}} ->
-            %% The manifest's next_offset is beyond the local log's last offset
-            %% (LocalFirst =< StartOffset, so this is not the local-ahead case
-            %% above): a leader election or a power-loss timeline change left the
-            %% local log shorter than the committed manifest. This is the "remote
-            %% tier ahead of local" case in failure-modes.md. Local data is
-            %% authoritative, so discard the remote manifest and restart from the
-            %% local log's first offset. Without this the open at StartOffset
-            %% fails identically on every retry_resolve, wedging tiering forever
-            %% and growing local disk unbounded (local retention only reclaims
-            %% offsets below the pinned next_offset). The empty-local-log shape
-            %% (offset_out_of_range = empty) is intentionally left to the retry
-            %% path below: an empty local log can be a transient writer-recovery
-            %% state, and resetting then would prematurely discard recoverable
-            %% remote data.
-            ?LOG_WARNING(
-                "~ts remote tier ahead of local log "
-                "(manifest_next=~b, local_first=~b). "
-                "Discarding remote manifest and restarting from the local log.",
-                [StreamId, StartOffset, LocalFirst]
-            ),
-            inc(State1, ?C_REMOTE_TIER_AHEAD_RECOVERIES, 1),
-            restart_at_local_floor(LocalFirst, Manifest, State1);
         {error, Reason} ->
+            %% The log changed after reconciliation read it, for example by a
+            %% new leader's truncation. Resolving again reconciles again.
             ?LOG_WARNING(
                 "Failed to open data reader for stream ~ts: ~p",
                 [StreamId, Reason]
@@ -1579,10 +1815,8 @@ start_reading0(
     end.
 
 %% Discard the remote manifest and restart tiering from the local log's first
-%% offset. Shared by both manifest/local divergence directions handled in
-%% start_reading0/1: local-ahead (local retention trimmed the local log past the
-%% manifest) and remote-ahead (the manifest's next_offset is beyond the local
-%% log after a timeline change). In both, local data is authoritative.
+%% offset, when local retention trimmed the local log past the manifest after
+%% reconciliation read it. Local data is authoritative.
 -spec restart_at_local_floor(osiris:offset(), #manifest{}, #state{}) -> #state{}.
 restart_at_local_floor(
     LocalFirst,
@@ -1635,9 +1869,9 @@ local_log_ahead(#state{cfg = #cfg{shared = Shared}, core = Core}) ->
 
 %% Recover from a permanently-trimmed segment by re-resolving the manifest and
 %% restarting the read. The manifest is still stalled at next_offset, so
-%% start_reading0/1 re-opens the data reader there, hits its offset_out_of_range
-%% branch (LocalFirst > StartOffset), and performs the manifest discard, the
-%% jump to LocalFirst, and the recovery-counter increment. Resetting the
+%% reconciliation finds the local log ahead of it (LocalFirst > next_offset) and
+%% performs the manifest discard, the jump to LocalFirst, and the
+%% recovery-counter increment. Resetting the
 %% in-flight bookkeeping here (matching the reinitialize effect) abandons the
 %% transfers that were queued behind the stall; their late results are dropped
 %% by the stale-Ref clause of handle_info/2. The fragments they uploaded are
@@ -1658,9 +1892,8 @@ handle_local_log_ahead(
         [StreamId, NextOffset, Reason, LocalFirst, NextOffset]
     ),
     %% Do NOT count the recovery here. This path restarts through
-    %% resolve_and_start/1 -> start_reading/1 -> start_reading0/1, whose
-    %% local-ahead clause opens the data reader at the same stale next_offset,
-    %% takes the same {offset_out_of_range, {LocalFirst, _}} error and counts it.
+    %% resolve_and_start/1 -> reconcile_and_start/2, whose local-ahead reset
+    %% counts it.
     %% Incrementing here as well reported one event as two, inflating every
     %% measurement taken from the counter (the documented signal for telling a
     %% benign recovery from the sustained #356 loop) by 2x on the upload path.

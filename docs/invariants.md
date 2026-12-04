@@ -23,13 +23,13 @@ States evolve as `M₀, M₁, …` under five operations: append (upload), rebal
 |---|---|---|
 | Coverage | `Cov(M) = [f, n)` and the fragment intervals are pairwise disjoint: every offset in `[f, n)` belongs to exactly one fragment, so the interior has no gap. | [upload-path.md](./upload-path.md) (Durability boundary) |
 | Durability | Every offset in `[f, n)` is durable in S3, and durability is promised for `[f, n)` **only**, not for the un-tiered tail `[n, T)`. Local segments are reclaimed by two independent drivers: the tiering fun (offsets below `n`, made safe by Coverage and Durability) and the user's retention bound (`max-age`/`max-bytes`), which is authoritative over upload progress and may trim un-tiered segments at or above `n` once they pass the bound. When that lifts `f_local` above `n`, the un-uploaded range `[n, f_local)` is lost from both tiers; see Reset safety. | [upload-path.md](./upload-path.md) (Drain loop), [architecture.md](./architecture.md) (Durability versus the local retention bound) |
-| Contiguous advance | `n` is non-decreasing. An append adds one fragment `x` with `lo(x) = n` and sets `n := hi(x)`. No operation advances `n` over an offset outside `Cov`. | [upload-path.md](./upload-path.md) (Drain loop) |
+| Contiguous advance | `n` is non-decreasing except under a truncation. An append adds one fragment `x` with `lo(x) = n` and sets `n := hi(x)`. No operation advances `n` over an offset outside `Cov`. | [upload-path.md](./upload-path.md) (Drain loop) |
 
 > **Non-guarantee.** The plugin does not guarantee that every acked offset reaches S3. Only `[f, n)` is durable. The un-uploaded tail past the user's retention bound is lost exactly as a non-tiered stream with the same policy would lose it: the bound is a stream-retention limit, not a local-disk limit, and local trimming wins over upload progress (see [architecture.md](./architecture.md), "Durability versus the local retention bound", and issues #206/#225/#227). A formal model must therefore scope durability to `[f, n)` and model the retention-trim-past-seam + reset; it must not assert that every appended offset is eventually durable.
 
 ## Retention
 
-Retention is the only operation that removes data, and it removes only a prefix.
+Retention and truncation are the only operations that remove data. Retention removes only a prefix, and truncation removes only a suffix (see Recovery).
 
 | Invariant | Statement | Where |
 |---|---|---|
@@ -52,7 +52,8 @@ Retention is the only operation that removes data, and it removes only a prefix.
 
 | Invariant | Statement | Where |
 |---|---|---|
-| Local authority | The local log is authoritative: if the local timeline diverges from the remote tier, `M` is truncated so that `n(M) ≤ T_local`. Write availability is never blocked on the remote tier. | [manifest.md](./manifest.md) (Resolving the manifest) |
+| Local authority | The leader's local log is authoritative: when the replica reader starts, `M` is reconciled with the leader's timeline by the rules `osiris_log:truncate_to/4` applies to a replica's log, so that every chunk in `Cov(M)` is on the leader's timeline and `n(M) ≤ T_local`. Write availability is never blocked on the remote tier. | [manifest.md](./manifest.md) (Resolving the manifest) |
+| Fencing | The reconciled manifest is committed in the reader's epoch before it is cached or synced to replicas, even when reconciliation changes nothing, so a deposed reader's commit cannot land after it (Epoch monotonicity). A stream that never committed a manifest is not fenced: its first persist conflicts with a deposed reader's first commit. | [manifest.md](./manifest.md) (Resolving the manifest) |
 | Key disjointness | Every object key carries a random UID, so writers contending across a leader change produce disjoint subsets of `Obj` and cannot overwrite one another. | [manifest.md](./manifest.md) (Concurrency control) |
 | Epoch monotonicity | The committed-manifest pointer in Khepri carries a non-decreasing epoch; an update tagged with epoch `e` is rejected once an update with epoch `> e` has committed, so a deposed writer cannot advance the committed manifest past its successor. | [manifest.md](./manifest.md) (Concurrency control) |
 
@@ -68,6 +69,8 @@ Append, rebalance, and retention keep the remote tier a contiguous extension bel
 
 | Invariant | Statement | Where |
 |---|---|---|
+| Truncation | After a truncation to chunk `c`, `Cov(M′) = [f, hi(c))` and every chunk in `Cov(M′)` is on the leader's timeline. The objects deleted are exactly those of `Obj(M)` at or above `f` that `M′` no longer references: the fragments and groups entirely after `c`, the fragment that holds `c` when `c` is not its last chunk, and every group that holds that fragment. Each replaced object is rewritten under a new UID, so no object's bytes change (Immutability), and the deletes happen after `M′` is committed. | [manifest.md](./manifest.md) (Resolving the manifest) |
+| Timeline reset | When no chunk in `M` is on the leader's timeline, the writer discards `M`, installs the empty manifest at the leader's floor, `f := n := f_local`, and deletes every object of `M` after the commit. `f` may move down here, below objects of `M` that GC would never reach. | [manifest.md](./manifest.md) (Resolving the manifest) |
 | Reset safety | When `f_local > n`, the writer discards `M` and installs the empty manifest at the floor: `f := n := f_local` and `Frag := ∅`. Coverage and Durability hold vacuously, since `Cov = ∅ = [f, n)`; the step advances `n` over `[n, f_local)` only while emptying coverage, so it never claims durability it lacks. This is the inverse of the #206 hole, which advanced `n` while claiming coverage. `f` and `n` are non-decreasing, and the seam is restored at `f_local`, so Tier overlap holds again with the remote tier empty and the local segments covering `[f_local, T)`. The discarded range `[f, f_local)` is lost by design: it is the un-uploaded tail together with the now-disconnected durable prefix, which cannot be kept without a hole in `M`. | [architecture.md](./architecture.md) (Durability versus the local retention bound) |
 
 ## Garbage collection

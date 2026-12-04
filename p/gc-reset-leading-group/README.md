@@ -1,6 +1,6 @@
 # GC × reset × leading-group durability seam
 
-Models the three-way interaction that neither sibling model exercises: a group finding flowing through `still_dangling/1`'s offset-only re-check across a remote-tier-ahead reset, when the reset has installed a new leading group below the live floor.
+Models the three-way interaction that neither sibling model exercises: a group finding flowing through `still_dangling/1`'s offset-only re-check across a reset after a leader change (the manifest shares no chunk with the leader's log), when the reset has installed a new leading group below the live floor.
 
 ## The bug
 
@@ -12,7 +12,7 @@ Models the three-way interaction that neither sibling model exercises: a group f
 The carve-out's `referenced_group_key` is captured once, at the sweep's snapshot (`build_lookup` / `lookup_entry`), and passed by value through `list_and_classify`. `still_dangling/1`, for a group finding, re-reads only the live floor (`Offset < first_offset`); it does not re-run `leading_group_info/2`. So the two guards together leave a hole:
 
 1. GC snapshots at floor `1000` and records the snapshot leading group `(900,1)`
-2. A remote-tier-ahead reset lowers the floor to `850` and installs a fresh leading group `(850,2)` (a GROUP with a fresh UID)
+2. The reset lowers the floor to `850` and installs a fresh leading group `(850,2)` (a GROUP with a fresh UID)
 3. Normal forward retention advances the floor to `870`, so `(850,2)` now straddles the floor (partial expiry) and is the live referenced leading group
 4. classify (against the stale snapshot) sees `(850,2)` below the snapshot floor `1000` and not equal to the snapshot `referenced_group_key` `(900,1)`, so it becomes a candidate
 5. `still_dangling` re-reads the live floor `870`; `850 < 870`, so it deletes the live leading group, an INV#2 dangling reference
