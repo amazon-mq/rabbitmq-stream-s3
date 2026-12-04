@@ -39,6 +39,7 @@ jobs:
       writer_fencing: ${{ steps.filter.outputs.writer_fencing }}
       manifest_replica_lifecycle: ${{ steps.filter.outputs.manifest_replica_lifecycle }}
       timeline_reconciliation: ${{ steps.filter.outputs.timeline_reconciliation }}
+      timeline_truncation: ${{ steps.filter.outputs.timeline_truncation }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,6 +87,8 @@ jobs:
           echo "$CHANGED" | grep -q '^p/manifest-replica-lifecycle/' && echo "manifest_replica_lifecycle=true" >> "$GITHUB_OUTPUT" || true
           echo "timeline_reconciliation=false" >> "$GITHUB_OUTPUT"
           echo "$CHANGED" | grep -q '^p/timeline-reconciliation/' && echo "timeline_reconciliation=true" >> "$GITHUB_OUTPUT" || true
+          echo "timeline_truncation=false" >> "$GITHUB_OUTPUT"
+          echo "$CHANGED" | grep -q '^p/timeline-truncation/' && echo "timeline_truncation=true" >> "$GITHUB_OUTPUT" || true
           if echo "$CHANGED" | grep -q '^\.github/workflows/p-model-check\.yaml'; then
             echo "gc_reset=true" >> "$GITHUB_OUTPUT"
             echo "gc_reset_multinode=true" >> "$GITHUB_OUTPUT"
@@ -100,6 +103,7 @@ jobs:
             echo "writer_fencing=true" >> "$GITHUB_OUTPUT"
             echo "manifest_replica_lifecycle=true" >> "$GITHUB_OUTPUT"
             echo "timeline_reconciliation=true" >> "$GITHUB_OUTPUT"
+            echo "timeline_truncation=true" >> "$GITHUB_OUTPUT"
           fi
 
   gc-reset:
@@ -815,3 +819,71 @@ jobs:
           expect_failure tcReachTruncateWipe 'Witness: reconciliation reached outcome TRUNCATE'
           expect_failure tcReachResetWipe 'Witness: reconciliation reached outcome RESET'
           expect_failure tcReachResetBelowFloor 'Witness: reconciliation reached outcome RESET'
+
+  timeline-truncation:
+    needs: changes
+    if: needs.changes.outputs.timeline_truncation == 'true' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install the P checker
+        run: |
+          dotnet tool install --global P --version 3.1.0 --configfile "$GITHUB_WORKSPACE/p/NuGet.config"
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Compile
+        run: |
+          cd p/timeline-truncation
+          p compile
+      - name: Tests that must hold
+        run: |
+          cd p/timeline-truncation
+          echo "::group::tcDesign (expect hold)"
+          p check -tc tcDesign -i 5000
+          echo "::endgroup::"
+          # PCT surfaces rare interleavings the random strategy misses.
+          echo "::group::tcDesign (expect hold, PCT)"
+          p check -tc tcDesign --sch-pct 10 -i 5000
+          echo "::endgroup::"
+      - name: Validation gates and reachability witnesses
+        run: |
+          cd p/timeline-truncation
+          # Each run stops at its first bug, so a large budget costs time only
+          # when a gate stops reproducing.
+          expect_failure() {
+            local tc="$1"
+            local message="$2"
+            rm -rf PCheckerOutput/
+            echo "::group::$tc (expect: $message)"
+            if p check -tc "$tc" -i 50000; then
+              echo "ERROR: $tc passed, but it must fail with: $message"
+              exit 1
+            fi
+            if ! grep -rqF "$message" PCheckerOutput/BugFinding/; then
+              echo "ERROR: $tc failed, but not with: $message"
+              exit 1
+            fi
+            echo "Expected failure reproduced: $message"
+            echo "::endgroup::"
+          }
+          # Deleting before the commit deletes objects the committed root references.
+          expect_failure tcDeleteFirst 'NoDanglingReference violated'
+          # Keeping the spanning fragment keeps a chunk past the cut.
+          expect_failure tcNoRewrite 'Agreement violated'
+          # A replica without the epoch check trims committed chunks that are not
+          # uploaded. The leader keeps its check, so only a replica can fail this.
+          expect_failure tcNoReplicaRetentionCheck 'QuorumOrTiered violated'
+          # The current 404 handling skips data.
+          expect_failure tcSkipOn404 'skipping data'
+          # Continuing after a 404 without comparing epochs mixes timelines
+          # inside the remote tier, where the handoff check cannot see it.
+          expect_failure tcNoEpochOn404 'the reader mixed timelines'
+          # The current handoff to the local log mixes timelines.
+          expect_failure tcNoHandoffCheck 'the reader mixed timelines'
+          # tcDesign reaches each of these paths, so it is not vacuous.
+          expect_failure tcReach404 'Witness: the reader hit a 404'
+          expect_failure tcReachReaderFailed 'Witness: the reader failed'
+          expect_failure tcReachRecovered404 'Witness: the reader recovered from a 404'
+          expect_failure tcReachReplicaTrim 'Witness: replica'
