@@ -12,7 +12,7 @@
                  [jepsen "0.3.11"]
                  ;; Official RabbitMQ Stream protocol client. The workload's :send/:poll
                  ;; ops are driven through this via Clojure interop (see client.clj).
-                 [com.rabbitmq/stream-client "1.6.0"]
+                 [com.rabbitmq/stream-client "1.13.1"]
                  ;; Pin slf4j-api to 2.x: jepsen's logback 1.5 needs it, but
                  ;; transitive resolution otherwise pulls 1.7.36 and logging
                  ;; init crashes (ClassNotFoundException LoggingEventAware).

@@ -17,7 +17,7 @@
     * static access_key_id/secret_key are configured, with the
       allow_static_credentials opt-in they require, so the IMDS/container
       credential paths are never used."
-  (:require [clojure.tools.logging :refer [info]]
+  (:require [clojure.tools.logging :refer [info warn]]
             [clojure.string :as str]
             [jepsen [control :as c]
                     [db :as db]
@@ -246,6 +246,89 @@
   single node (the coordinator is cluster-global). Runs in an SSH context."
   [node]
   (util/meh (rabbitmqctl-eval node member-churn-eval)))
+
+;; For each jepsen-<k> stream, its name, leader node and replica nodes, as one
+;; binary: "jepsen-3 rabbit@n1 rabbit@n2 rabbit@n4;jepsen-5 ...". The leader is
+;; the first node of each entry.
+(def ^:private stream-topology-eval
+  (str "Qs = [Q || Q <- rabbit_amqqueue:list(<<\"/\">>), "
+       "begin N = element(4, amqqueue:get_name(Q)), "
+       "byte_size(N) >= 8 andalso binary:part(N, 0, 7) =:= <<\"jepsen-\">> end], "
+       "iolist_to_binary([begin TS = amqqueue:get_type_state(Q), "
+       "[element(4, amqqueue:get_name(Q)), \" \", atom_to_list(maps:get(leader_node, TS)), "
+       "[[\" \", atom_to_list(R)] || R <- maps:get(replica_nodes, TS, [])], \";\"] "
+       "end || Q <- Qs])."))
+
+(defn stream-topology
+  "Returns [{:stream name :leader node :replicas [node ...]}] for the jepsen
+  streams, as seen by `node`. Node names are jepsen node names (`n1`), not
+  Erlang node names. Runs in an SSH context."
+  [node]
+  (let [out (rabbitmqctl-eval node stream-topology-eval)]
+    (for [entry (str/split (or (second (re-find #"<<\"(.*)\">>" out)) "") #";")
+          :let [[stream leader & replicas]
+                (map #(str/replace % #"^rabbit@" "") (str/split (str/trim entry) #"\s+"))]
+          :when (and stream leader)]
+      {:stream stream :leader leader :replicas (vec replicas)})))
+
+(defn- queue-lookup-expr [stream]
+  (str "{ok, Q} = rabbit_amqqueue:lookup(rabbit_misc:r(<<\"/\">>, queue, <<\""
+       stream "\">>)), "))
+
+(defn write-on-leader!
+  "Writes `n` records of about 1 KB directly to the osiris writer of `stream`,
+  which must be local to `node`. The records are encoded like the workload's
+  messages, with the value -1, which the workload never sends, so a consumer
+  that ever reads one shows that data from a discarded timeline was served.
+  Runs in an SSH context."
+  [node stream n]
+  (rabbitmqctl-eval
+    node
+    (str (queue-lookup-expr stream)
+         "Name = maps:get(name, amqqueue:get_type_state(Q)), "
+         "Pid = amqqueue:get_pid(Q), true = node(Pid) =:= node(), "
+         ;; Refuse to write unless the pid is this stream's writer.
+         "#{name := WName} = osiris_util:get_reader_context(Pid), "
+         "true = iolist_to_binary(WName) =:= iolist_to_binary(Name), "
+         "Body = iolist_to_binary(amqp10_framing:encode_bin({'v1_0.data', "
+         "<<\"-1|\", (binary:copy(<<\"x\">>, 1000))/binary>>})), "
+         "[osiris:write(Pid, Body) || _ <- lists:seq(1, " n ")], "
+         "{Name, Pid}.")))
+
+(defn restart-replica-reader!
+  "Kills the plugin's replica reader for `stream` on `node`, its leader, so that
+  its supervisor restarts it. On start the reader reads the local log from the
+  manifest's next offset. Runs in an SSH context."
+  [node stream]
+  (rabbitmqctl-eval
+    node
+    (str (queue-lookup-expr stream)
+         "SId = iolist_to_binary(maps:get(name, amqqueue:get_type_state(Q))), "
+         "Pid = rabbitmq_stream_s3_registry:whereis_name({SId, node()}), "
+         "true = is_pid(Pid), exit(Pid, kill), ok.")))
+
+(defn leader-offsets
+  "Returns {:committed c :last l :manifest-next n} for `stream` on its leader
+  `node`: the writer's committed and last written offsets, and the next offset
+  of this node's cached manifest (-1 when there is none). Runs in an SSH
+  context."
+  [node stream]
+  (let [out (rabbitmqctl-eval
+              node
+              (str (queue-lookup-expr stream)
+                   "TS = amqqueue:get_type_state(Q), "
+                   "C = osiris_counters:overview({osiris_writer, amqqueue:get_name(Q)}), "
+                   "Next = case rabbitmq_stream_s3_manifest_replica:get_range("
+                   "iolist_to_binary(maps:get(name, TS))) of {_, N} -> N; _ -> -1 end, "
+                   "{maps:get(committed_offset, C, -1), maps:get(offset, C, -1), Next}."))
+        [c l n] (map parse-long (re-seq #"-?\d+" (str out)))]
+    {:committed c :last l :manifest-next n}))
+
+(defn kill-broker!
+  "Kills the broker's Erlang VM on the current node with SIGKILL. Runs in an
+  SSH context."
+  []
+  (c/su (cu/grepkill! "beam.smp")))
 
 ;; The plugin's read/write paths are instrumented, not logged, so these
 ;; counters are how the test proves S3 was actually exercised (see the
@@ -495,7 +578,14 @@
     (primaries [_ test] [(first (:nodes test))])
     (setup-primary! [_ test node]
       (info node "waiting for the stream subsystem to be ready")
-      (await-stream-ready node))
+      (await-stream-ready node)
+      ;; The workload declares its streams after setup, so a policy set here
+      ;; decides how many members each stream gets.
+      (when-let [size (:stream-cluster-size test)]
+        (info node "limiting jepsen streams to" size "members")
+        (rabbitmqctl node :set_policy :--apply-to :streams
+                     "jepsen-cluster-size" "^jepsen-"
+                     (str "{\"initial-cluster-size\":" size "}"))))
 
     db/LogFiles
     (log-files [_ test node]
@@ -512,11 +602,15 @@
       ;; those (over SSH) and hand them to the read (which uses the Stream client
       ;; over a fresh Environment, no SSH context). The same committed offsets are
       ;; the replica-consistency checker's stale-floor oracle, so snapshot them.
+      ;; A failure here leaves the durability checker without reads, so log it
+      ;; rather than swallow it.
       (when (= node (first (:nodes test)))
-        (util/meh
+        (try
           (let [co (committed-offsets node)]
             (reset! committed-offsets-snapshot co)
-            (sc/capture-authoritative-reads! test co))))
+            (sc/capture-authoritative-reads! test co))
+          (catch Exception e
+            (warn e "authoritative read failed"))))
       ;; Broker logs + the S3 plugin's status output for post-mortem.
       (util/meh
         (rabbitmqctl node :stream_s3_status

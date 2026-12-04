@@ -34,8 +34,14 @@
     "Cap on the durability checker's end-to-end read (per committed-offset target)"
     :default 180 :parse-fn parse-long]
    [nil "--faults FAULTS"
-    "Comma-separated: partition, s3-outage, s3-latency, leader-move, member-churn"
+    (str "Comma-separated: partition, s3-outage, s3-latency, leader-move, "
+         "member-churn, split-commit")
     :default "partition"]
+   [nil "--stream-cluster-size N"
+    (str "Members per stream, set with an initial-cluster-size policy. Defaults "
+         "to every node, or to 3 with the split-commit fault, which needs streams "
+         "with fewer members than nodes.")
+    :parse-fn parse-long]
    [nil "--final-read-tier TIER"
     (str "Which tier the final verification reads exercise: 'local' (leave data "
          "where it lies) or 's3' (force one local-retention trim after healing so "
@@ -46,7 +52,11 @@
 (defn streams3-test
   [opts]
   (nem/validate-faults! opts)
-  (let [wl (workload/workload opts)]
+  (let [opts (cond-> (assoc opts :named-producers? (nem/restarts-writers? opts))
+               (and (nil? (:stream-cluster-size opts))
+                    (contains? (nem/faults opts) "split-commit"))
+               (assoc :stream-cluster-size 3))
+        wl   (workload/workload opts)]
     (merge
       tests/noop-test
       opts
@@ -64,18 +74,16 @@
                     {:perf     (checker/perf)
                      :timeline (timeline/html)
                      ;; The kafka workload checker is authoritative on its own,
-                     ;; except when a fault restarts the stream's writer: producer
-                     ;; recovery then drifts our send offsets (see client.clj), so
-                     ;; its offset-consistency analyzers go red on artifacts. Both
-                     ;; leader-move and member-churn do this — the latter because
-                     ;; the coordinator's delete_replica stops and restarts every
-                     ;; member, not just the removed one. We downgrade the checker
-                     ;; to advisory in those cases and let the durability checker
-                     ;; carry the safety verdict.
+                     ;; except when a fault restarts the stream's writer. Producer
+                     ;; recovery then drifts our send offsets, and the named
+                     ;; producers used for those faults make osiris write a
+                     ;; tracking snapshot, which takes an offset, at every segment
+                     ;; roll (see client.clj). Either way its offset-consistency
+                     ;; analyzers go red on artifacts, so we downgrade the checker
+                     ;; to advisory and let the durability checker carry the
+                     ;; safety verdict.
                      :workload (s3-checker/downgrade-when
-                                 (fn [t] (let [fs (nem/faults t)]
-                                           (or (contains? fs "leader-move")
-                                               (contains? fs "member-churn"))))
+                                 :named-producers?
                                  (:checker wl))
                      ;; Authoritative no-loss / no-duplicate via an end-to-end
                      ;; read, sound even when send offsets are unreliable.
@@ -98,7 +106,8 @@
                     ;; idempotent, so healing an inactive fault is harmless.
                     (gen/nemesis [{:type :info :f :stop-partition}
                                   {:type :info :f :stop-s3-outage}
-                                  {:type :info :f :stop-s3-latency}])
+                                  {:type :info :f :stop-s3-latency}
+                                  {:type :info :f :stop-split-commit}])
                     (gen/sleep (:final-settle-sec opts))
                     ;; With --final-read-tier s3, force one trim after healing so
                     ;; the final reads drain from the now-trimmed (S3-only) tier
