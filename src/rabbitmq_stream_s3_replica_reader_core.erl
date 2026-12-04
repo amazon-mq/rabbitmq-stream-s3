@@ -659,7 +659,8 @@ apply_fragment(
         first_timestamp := FirstTs,
         last_timestamp := LastTs,
         next_offset := NextOffset,
-        size := Size
+        size := Size,
+        epochs := FragmentEpochs
     } = Meta,
     Entry = ?ENTRY(FirstOffset, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid),
     Edit = #edit{
@@ -667,6 +668,9 @@ apply_fragment(
         first_timestamp = Manifest0#manifest.first_timestamp,
         first_last_timestamp = Manifest0#manifest.first_last_timestamp,
         next_offset = NextOffset,
+        epochs = rabbitmq_stream_s3_manifest:append_epochs(
+            Manifest0#manifest.epochs, FragmentEpochs
+        ),
         size = Size,
         entries = Entry,
         pos = byte_size(Manifest0#manifest.entries),

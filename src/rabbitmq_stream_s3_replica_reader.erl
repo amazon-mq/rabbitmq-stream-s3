@@ -940,7 +940,7 @@ group_magic(?MANIFEST_KIND_MEGA_GROUP) ->
     {ok, rabbitmq_stream_s3_db:revision()} | {error, term()}.
 do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision) ->
     Uid = rabbitmq_stream_s3:uid(),
-    Data = serialize_manifest(Manifest),
+    Data = rabbitmq_stream_s3_manifest:serialize_root(Manifest),
     Ref = #manifest_ref{epoch = Epoch, uid = Uid},
     Key = rabbitmq_stream_s3:manifest_key(StreamId, Ref),
     case rabbitmq_stream_s3_api:put(Key, Data) of
@@ -1001,19 +1001,6 @@ stale_manifest_ref(Ref, Ref) ->
     skip;
 stale_manifest_ref(_NewRef, #manifest_ref{} = OldRef) ->
     {delete, OldRef}.
-
--spec serialize_manifest(#manifest{}) -> binary().
-serialize_manifest(#manifest{
-    first_offset = FirstOffset,
-    next_offset = NextOffset,
-    first_timestamp = FirstTs,
-    first_last_timestamp = FirstLastTs,
-    total_size = TotalSize,
-    entries = Entries
-}) ->
-    <<?MANIFEST_ROOT_MAGIC, ?MANIFEST_ROOT_VERSION:32/unsigned, FirstOffset:64/unsigned,
-        NextOffset:64/unsigned, FirstTs:64/signed, FirstLastTs:64/signed, 0:2/unsigned,
-        TotalSize:70/unsigned, Entries/binary>>.
 
 %% ------------------------------------------------------------------
 %% Effect execution
@@ -1423,7 +1410,7 @@ classify_store_result(Other, _StreamId) ->
 -spec classify_object_result(term(), non_neg_integer(), binary()) ->
     {ok, #manifest{}} | {retry, term()}.
 classify_object_result({ok, Data}, Rev, _Key) ->
-    {ok, (parse_manifest_root(Data))#manifest{revision = Rev}};
+    {ok, (rabbitmq_stream_s3_manifest:parse_root(Data))#manifest{revision = Rev}};
 classify_object_result({error, not_found}, Rev, _Key) when Rev =< 0 ->
     %% No committed revision: a genuinely new stream that has not persisted a
     %% manifest. Empty is correct.
@@ -1484,17 +1471,6 @@ resolve_and_start(#state{cfg = #cfg{stream = StreamId}} = State0) ->
 -spec reset_manifest(osiris:offset(), rabbitmq_stream_s3_db:revision()) -> #manifest{}.
 reset_manifest(LocalFirst, Revision) ->
     #manifest{first_offset = LocalFirst, next_offset = LocalFirst, revision = Revision}.
-
--spec parse_manifest_root(binary()) -> #manifest{}.
-parse_manifest_root(?MANIFEST(FirstOffset, NextOffset, FirstTs, FirstLastTs, TotalSize, Entries)) ->
-    #manifest{
-        first_offset = FirstOffset,
-        next_offset = NextOffset,
-        first_timestamp = FirstTs,
-        first_last_timestamp = FirstLastTs,
-        total_size = TotalSize,
-        entries = Entries
-    }.
 
 %% Close the open osiris data reader, if any, and clear it from the state.
 %% The osiris_log state holds open file descriptors to local segment files.
@@ -1714,6 +1690,7 @@ drain(
             ChunkSize = NextPos - Pos,
             Chunk = #{
                 chunk_id => maps:get(chunk_id, Header),
+                epoch => maps:get(epoch, Header),
                 timestamp => maps:get(timestamp, Header),
                 num_records => maps:get(num_records, Header),
                 data_size => maps:get(data_size, Header),
@@ -2745,7 +2722,7 @@ classify_object_result_not_found_with_revision_retries_test() ->
 
 %% A fetched manifest object parses and carries the Khepri revision.
 classify_object_result_ok_parses_with_revision_test() ->
-    Data = ?MANIFEST(0, 0, 0, 0, 0, <<>>),
+    Data = rabbitmq_stream_s3_manifest:serialize_root(#manifest{}),
     {ok, Manifest} = classify_object_result({ok, Data}, 42, <<"k">>),
     ?assertEqual(42, Manifest#manifest.revision).
 

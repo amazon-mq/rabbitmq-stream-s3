@@ -73,6 +73,7 @@ groups() ->
             sync_triggers_local_retention_on_idle_replica,
             message_count_reflects_remote_tier,
             resumes_after_restart,
+            records_epoch_history,
             lost_transfer_result_recovered_by_deadline,
             large_record_cuts_immediately,
             seed_log_uploads_deterministic,
@@ -547,6 +548,33 @@ resumes_after_restart(Config) ->
 
     %% No duplicate fragments (new fragments were appended, not re-uploaded).
     ?assert(length(list_fragment_offsets(Config)) > FragmentsAfterFirst).
+
+%% The committed root records the last uploaded chunk of each writer epoch.
+records_epoch_history(Config) ->
+    StreamId = ?config(stream_id, Config),
+    WriterCfg = ?config(writer_cfg, Config),
+
+    Writer1 = start_writer(Config, #{fragment_target_size => 500}),
+    [osiris_writer:write(Writer1, <<"epoch one">>) || _ <- lists:seq(1, 100)],
+    flush_writer(Writer1),
+    ok = await_offset(StreamId, 50),
+    ok = osiris_writer:stop(WriterCfg),
+
+    Writer2 = start_writer(Config, #{epoch => 2}, #{fragment_target_size => 500}),
+    [osiris_writer:write(Writer2, <<"epoch two">>) || _ <- lists:seq(1, 100)],
+    flush_writer(Writer2),
+    ok = await_offset(StreamId, 150),
+
+    {ok, #{uid := Uid, epoch := 2}} = rabbitmq_stream_s3_db:get(StreamId),
+    Key = rabbitmq_stream_s3:manifest_key(StreamId, #manifest_ref{epoch = 2, uid = Uid}),
+    {ok, Data} = rabbitmq_stream_s3_api:get(Key, #{}),
+    #manifest{next_offset = N, epochs = Epochs} = rabbitmq_stream_s3_manifest:parse_root(Data),
+    %% Every epoch-one chunk was uploaded before the first epoch-two chunk, so
+    %% the last epoch-one chunk is the last of the first 100 records.
+    ?assertMatch([{1, E1}, {2, E2}] when E1 < 100 andalso E2 >= 100 andalso E2 < N, Epochs),
+    ?assertEqual(
+        Epochs, (rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId))#manifest.epochs
+    ).
 
 large_record_cuts_immediately(Config) ->
     StreamId = ?config(stream_id, Config),

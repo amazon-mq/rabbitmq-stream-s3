@@ -45,6 +45,7 @@ all() ->
         assembly_cuts_at_or_above_target,
         assembly_spans_are_non_overlapping,
         assembly_index_positions_are_monotonic,
+        assembly_epochs_are_last_chunk_per_epoch,
         %% Fragment iterator properties
         iterator_visits_all_fragments,
         iterator_returns_fragments_in_order,
@@ -414,6 +415,7 @@ apply_n_fragments(N, Threshold, State) ->
                 next_offset => NextOff,
                 size => 64_000_000,
                 num_chunks => 100,
+                epochs => [{I + 1, NextOff - 1}],
                 spans => [{0, 8, 64_000_008}]
             },
             {S1, Ref, _} = rabbitmq_stream_s3_replica_reader_core:fragment_cut(Meta, S0),
@@ -482,7 +484,8 @@ prop_broadcast_edits_complete_across_persist_cycles() ->
             ),
             Replicated#manifest.entries =:= FinalPersisted#manifest.entries andalso
                 Replicated#manifest.next_offset =:= FinalPersisted#manifest.next_offset andalso
-                Replicated#manifest.total_size =:= FinalPersisted#manifest.total_size
+                Replicated#manifest.total_size =:= FinalPersisted#manifest.total_size andalso
+                Replicated#manifest.epochs =:= FinalPersisted#manifest.epochs
         end
     ).
 
@@ -539,6 +542,7 @@ complete_fragments(N, State0, Offset) ->
         next_offset => Offset + 100,
         size => 64_000_000,
         num_chunks => 100,
+        epochs => [{Offset div 100 + 1, Offset + 99}],
         spans => [{0, 8, 64_000_008}]
     },
     {S1, Ref, _} = rabbitmq_stream_s3_replica_reader_core:fragment_cut(Meta, State0),
@@ -612,7 +616,15 @@ prop_broadcast_edits_with_retention() ->
             Replicated#manifest.entries =:= FinalPersisted#manifest.entries andalso
                 Replicated#manifest.first_offset =:= FinalPersisted#manifest.first_offset andalso
                 Replicated#manifest.next_offset =:= FinalPersisted#manifest.next_offset andalso
-                Replicated#manifest.total_size =:= FinalPersisted#manifest.total_size
+                Replicated#manifest.total_size =:= FinalPersisted#manifest.total_size andalso
+                Replicated#manifest.epochs =:= FinalPersisted#manifest.epochs andalso
+                %% Each fragment is its own epoch, and retention keeps the
+                %% epochs of the fragments it removed.
+                FinalPersisted#manifest.epochs =:=
+                    [
+                        {O div 100 + 1, O + 99}
+                     || O <- lists:seq(0, FinalPersisted#manifest.next_offset - 1, 100)
+                    ]
         end
     ).
 
@@ -643,6 +655,7 @@ run_ops_with_retention([fragment | Rest], State0, Offset, Rev, Threshold, Edits)
         next_offset => Offset + 100,
         size => 64_000_000,
         num_chunks => 100,
+        epochs => [{Offset div 100 + 1, Offset + 99}],
         spans => [{0, 8, 64_000_008}]
     },
     {S1, Ref, _} = rabbitmq_stream_s3_replica_reader_core:fragment_cut(Meta, State0),
@@ -737,6 +750,27 @@ prop_assembly_size_is_sum_of_chunks() ->
             Meta = rabbitmq_stream_s3_fragment_assembly:metadata(Assembly),
             ExpectedSize = lists:sum([maps:get(data_size, C) || C <- Chunks]),
             maps:get(size, Meta) =:= ExpectedSize
+        end
+    ).
+
+assembly_epochs_are_last_chunk_per_epoch(_Config) ->
+    rabbit_ct_proper_helpers:run_proper(
+        fun prop_assembly_epochs_are_last_chunk_per_epoch/0, [], 500
+    ).
+
+prop_assembly_epochs_are_last_chunk_per_epoch() ->
+    ?FORALL(
+        Chunks,
+        gen_chunk_sequence(),
+        begin
+            Assembly = build_assembly(Chunks),
+            Meta = rabbitmq_stream_s3_fragment_assembly:metadata(Assembly),
+            Epochs = lists:usort([maps:get(epoch, C) || C <- Chunks]),
+            Expected = [
+                {E, lists:max([maps:get(chunk_id, C) || #{epoch := CE} = C <- Chunks, CE =:= E])}
+             || E <- Epochs
+            ],
+            maps:get(epochs, Meta) =:= Expected
         end
     ).
 
@@ -946,18 +980,21 @@ gen_chunk_sequence() ->
     ?LET(
         N,
         integer(1, 20),
-        gen_chunks_in_segment(N, 0, 0, 8)
+        gen_chunks_in_segment(N, 0, 0, 8, 1)
     ).
 
-gen_chunks_in_segment(0, _Offset, _Ts, _Pos) ->
+%% Each chunk starts a new epoch with probability 1/4, by one or more.
+gen_chunks_in_segment(0, _Offset, _Ts, _Pos, _Epoch) ->
     [];
-gen_chunks_in_segment(N, Offset, Ts, Pos) ->
+gen_chunks_in_segment(N, Offset, Ts, Pos, Epoch0) ->
     ?LET(
-        {DataSize, NumRecs},
-        {integer(50, 5000), integer(1, 100)},
+        {DataSize, NumRecs, EpochBump},
+        {integer(50, 5000), integer(1, 100), frequency([{3, 0}, {1, integer(1, 3)}])},
         begin
+            Epoch = Epoch0 + EpochBump,
             Chunk = #{
                 chunk_id => Offset,
+                epoch => Epoch,
                 timestamp => Ts,
                 num_records => NumRecs,
                 data_size => DataSize,
@@ -968,7 +1005,7 @@ gen_chunks_in_segment(N, Offset, Ts, Pos) ->
             },
             ?LET(
                 Rest,
-                gen_chunks_in_segment(N - 1, Offset + NumRecs, Ts + 100, Pos + DataSize),
+                gen_chunks_in_segment(N - 1, Offset + NumRecs, Ts + 100, Pos + DataSize, Epoch),
                 [Chunk | Rest]
             )
         end
@@ -1030,6 +1067,7 @@ gen_chunks_in_segment_at(N, Offset, Ts, Pos, SegOffset) ->
         begin
             Chunk = #{
                 chunk_id => Offset,
+                epoch => 1,
                 timestamp => Ts,
                 num_records => NumRecs,
                 data_size => DataSize,

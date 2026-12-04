@@ -83,7 +83,7 @@
 -define(INDEX_RECORD_B, 20).
 
 %% Manifest tree.
--define(MANIFEST_ROOT_VERSION, 1).
+-define(MANIFEST_ROOT_VERSION, 2).
 -define(MANIFEST_ROOT_MAGIC, "OSIR").
 -define(MANIFEST_GROUP_VERSION, 1).
 -define(MANIFEST_GROUP_MAGIC, "OSIG").
@@ -109,17 +109,33 @@
 %% = 49 bytes
 -define(MANIFEST_HEADER_SIZE, 49).
 
--define(MANIFEST(FirstOffset, NextOffset, FirstTs, FirstLastTs, TotalSize, Entries), <<
-    ?MANIFEST_ROOT_MAGIC,
-    ?MANIFEST_ROOT_VERSION:32/unsigned,
-    FirstOffset:64/unsigned,
-    NextOffset:64/unsigned,
-    FirstTs:64/signed,
-    FirstLastTs:64/signed,
-    0:2/unsigned,
-    TotalSize:70/unsigned,
-    %% Entries array:
-    Entries/binary
+%% The root has the shared header, then the epoch history, then the entries.
+%% The epoch history is a count followed by that many `?EPOCH_ENTRY/2' pairs.
+-define(MANIFEST(
+    FirstOffset, NextOffset, FirstTs, FirstLastTs, TotalSize, NumEpochs, Epochs, Entries
+),
+    <<
+        ?MANIFEST_ROOT_MAGIC,
+        ?MANIFEST_ROOT_VERSION:32/unsigned,
+        FirstOffset:64/unsigned,
+        NextOffset:64/unsigned,
+        FirstTs:64/signed,
+        FirstLastTs:64/signed,
+        0:2/unsigned,
+        TotalSize:70/unsigned,
+        NumEpochs:32/unsigned,
+        Epochs:(NumEpochs * ?EPOCH_ENTRY_B)/binary,
+        %% Entries array:
+        Entries/binary
+    >>
+).
+
+%% An entry of the root's epoch history: the last chunk ID the manifest holds
+%% in an epoch.
+-define(EPOCH_ENTRY_B, 16).
+-define(EPOCH_ENTRY(Epoch, LastChunkId), <<
+    Epoch:64/unsigned,
+    LastChunkId:64/unsigned
 >>).
 
 %% Helper macros to form #manifest.entries array entries. Entries may either
@@ -184,6 +200,12 @@
     %% headers or index data. This is the summed `#fragment.size` of
     %% all fragments in the remote tier.
     total_size = 0 :: non_neg_integer(),
+    %% The last chunk ID of each epoch of the manifest's chunks, oldest epoch
+    %% first, in the shape of `osiris_log:last_epoch_chunk_ids/2'. Retention
+    %% does not prune it: entries below `first_offset' describe chunks that
+    %% retention has removed, which lets a reader that read them check its
+    %% position against the timeline.
+    epochs = [] :: rabbitmq_stream_s3_manifest:epochs(),
     %% The revision the manifest was last fetched or uploaded at.
     %% This is used for an optimistic concurrency control.
     revision = 0 :: rabbitmq_stream_s3_db:revision(),
@@ -224,6 +246,9 @@
     first_timestamp :: osiris:timestamp(),
     first_last_timestamp :: osiris:timestamp(),
     next_offset :: osiris:offset() | undefined,
+    %% The epoch history after the edit, or `undefined' to keep the
+    %% manifest's. Only appends set it.
+    epochs = undefined :: rabbitmq_stream_s3_manifest:epochs() | undefined,
     %% The difference in total segment size. Adds or removes from
     %% #manifest.total_size depending on the operation.
     size = 0 :: integer(),

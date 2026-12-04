@@ -22,7 +22,8 @@ all() ->
         index_records_multi_span,
         cut_at_segment_boundary,
         single_chunk_exceeds_target,
-        zero_size_chunk_no_cut
+        zero_size_chunk_no_cut,
+        tracks_epochs
     ].
 
 init_per_suite(Config) -> Config.
@@ -101,7 +102,25 @@ metadata_correct(_Config) ->
     ?assertEqual(2000, maps:get(last_timestamp, Meta)),
     ?assertEqual(1100, maps:get(size, Meta)),
     ?assertEqual(2, maps:get(num_chunks, Meta)),
+    ?assertEqual([{1, 50}], maps:get(epochs, Meta)),
     ?assertEqual([{0, 8, 1108}], maps:get(spans, Meta)).
+
+%% The metadata records the last chunk ID in each epoch, oldest epoch first.
+tracks_epochs(_Config) ->
+    Chunks = [
+        (chunk(0, 1000, 10))#{epoch => 3},
+        (chunk(50, 2000, 10))#{epoch => 3},
+        (chunk(100, 3000, 10))#{epoch => 5},
+        (chunk(150, 4000, 10))#{epoch => 7},
+        (chunk(200, 5000, 10))#{epoch => 7}
+    ],
+    S = lists:foldl(
+        fun rabbitmq_stream_s3_fragment_assembly:add_chunk/2,
+        rabbitmq_stream_s3_fragment_assembly:new(1000),
+        Chunks
+    ),
+    Meta = rabbitmq_stream_s3_fragment_assembly:metadata(S),
+    ?assertEqual([{3, 50}, {5, 100}, {7, 200}], maps:get(epochs, Meta)).
 
 index_records_single_span(_Config) ->
     %% Two chunks in one segment. Span starts at pos 8.
@@ -184,6 +203,7 @@ chunk(Offset, Ts, DataSize) ->
 chunk(Offset, Ts, DataSize, SegOffset, Pos, NextPos) ->
     #{
         chunk_id => Offset,
+        epoch => 1,
         timestamp => Ts,
         num_records => 50,
         data_size => DataSize,

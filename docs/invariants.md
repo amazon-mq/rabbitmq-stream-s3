@@ -45,6 +45,7 @@ Retention is the only operation that removes data, and it removes only a prefix.
 | Ordering | Fragment intervals are pairwise disjoint and totally ordered by offset, so an offset resolves to at most one fragment; a group's children are stored in increasing offset order. | [manifest.md](./manifest.md) (Data structure) |
 | Immutability | Group objects are immutable. `Obj(M)` changes only by creation (rebalance adds a group and removes nothing) and by deletion (Deletion set). No object's bytes are rewritten. | [manifest.md](./manifest.md) (Factoring out groups) |
 | Edit ordering | Within the edit sequence a persist emits, the append that creates an entry precedes any rebalance edit that replaces it. | [manifest.md](./manifest.md) (Edit ordering when rebalancing) |
+| Epoch history | The root's epoch history `E(M)` is strictly increasing in both epoch and chunk ID and every chunk ID in it is below `n`. When `M` holds chunks, its last chunk ID is in `[f, n)` and at or above the offset of the last root entry. An append extends `E` with the epochs of the new fragment's chunks, and no other edit changes it, so entries below `f` describe chunks retention removed. `apply_edit/2` checks these properties on every edit. | [manifest.md](./manifest.md) (Epoch history) |
 | Single mutator | Persist, rebalance, and retention all rewrite the leading entries, and at most one is in flight, so none observes a front another has concurrently changed. | [upload-path.md](./upload-path.md) (Functional core) |
 
 ## Consistency and concurrency

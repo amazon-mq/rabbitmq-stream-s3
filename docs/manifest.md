@@ -96,7 +96,7 @@ Manifest objects are serialized in a custom binary format to minimize memory and
 +---------------+---------------+---------------+---------------+
 | Manifest magic (0x4f534952 = "OSIR")                          |
 +---------------------------------------------------------------+
-| Manifest version (0x00000001)                                 |
+| Manifest version (0x00000002)                                 |
 +---------------------------------------------------------------+
 | First offset (u64)                                            |
 |                                                               |
@@ -115,11 +115,22 @@ Manifest objects are serialized in a custom binary format to minimize memory and
 |                                                               |
 |               +-----------------------------------------------|
 +---------------+                                               |
+| Number of epoch history entries (u32)                         |
+|               +-----------------------------------------------|
++---------------+                                               |
+| Epoch history entries                                         |
+: (16 bytes each)                                               :
+:                                                               :
++---------------------------------------------------------------+
 | Contiguous list of entries                                    |
 : (until EOF)                                                   :
 :                                                               :
 +---------------------------------------------------------------+
 ```
+
+Each epoch history entry is an epoch (u64) followed by the last chunk ID (u64) the manifest holds in that epoch. See [Epoch history](#epoch-history).
+
+Version 1 roots, written before the epoch history was recorded, are not read: nothing in them shows which timeline their chunks are on. A stream whose remote tier was written by an earlier version needs a fresh bucket.
 
 ---
 
@@ -240,6 +251,16 @@ When the first entry in the root is a group:
 
 The manifest's `first_offset` is the authoritative marker for "oldest available data." Readers (via the fragment iterator) use this to skip deleted entries when descending into groups. The iterator positions itself at the first entry whose offset is at or above `first_offset`, avoiding 404s on fragments that retention has already cleaned up. This works recursively through kilo-groups and mega-groups.
 
+### Epoch history
+
+The root records, for each epoch, the ID of the last chunk the manifest holds in that epoch, oldest epoch first. This is the shape `osiris_log:last_epoch_chunk_ids/2` returns for a local log, and it describes the manifest's timeline the way the index files describe a replica's.
+
+- The remote replica reader takes the epoch from the header of each chunk it drains. Each fragment's metadata carries the history of its own chunks, and the append of the fragment extends the root's history with it
+- Retention does not prune the history. Its entries below `first_offset` describe chunks retention removed, so a reader that read them can still check its position against the timeline (see [read-path.md](./read-path.md), Timeline checks). The history grows by one 16-byte entry per epoch
+- Group objects and fragment entries do not carry epochs, and rebalancing does not change the history
+
+The history is not used yet. It is the input for reconciling the manifest with a new leader's log after a leader change.
+
 ### Resolving the manifest
 
 When a writer starts up for a stream, the remote replica reader downloads the manifest root from the remote tier to determine what local data needs to be uploaded. It compares the manifest's `next_offset` against the local log to determine where to begin uploading. If the remote tier is ahead of the local log (due to an epoch change or data directory reset), the remote replica reader truncates the manifest to match the local log.
@@ -302,6 +323,8 @@ An edit describes a modification to the manifest's entries array using three fie
 - **Replace** (rebalancing factors fragments into a group): `pos = P`, `len = L`, `entries = <group entry>`. Splices a group pointer in place of the factored-out fragment entries.
 
 An edit also carries updated top-level metadata (`first_offset`, `next_offset`, `first_timestamp`) and a signed `size` delta (added to the manifest's `total_size`; negative for retention) so the replica can update its manifest root without recomputing from the entries array.
+
+An append also carries the epoch history that includes the new fragment. Rebalance and retention edits leave the history unset, so a retention edit computed against an older snapshot cannot overwrite appends made since, and the writer and the replicas compute the same history.
 
 ### Edit ordering when rebalancing
 
