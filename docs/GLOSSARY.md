@@ -24,6 +24,10 @@ Either a single record (simple entry) or a batch of possibly compressed records 
 
 Monotonically increasing number incremented with each writer election. Used to truncate uncommitted data when a writer is deposed. Equivalent to Raft terms.
 
+## Epoch history
+
+The last chunk ID in each epoch of a log or manifest, oldest epoch first, as returned by `osiris_log:last_epoch_chunk_ids/2`. It describes a timeline: a replica compares its own with the writer's to find the last chunk they share. The manifest root stores one for the chunks it holds, and the remote replica reader compares it with the writer's on start. See [manifest.md](./manifest.md#epoch-history).
+
 ## Fragment
 
 A remote-tier object containing a section of chunk-aligned segment data followed by index records. Fragments are typically around 64 MiB but vary in size. The object starts with an 8-byte header (magic + version), then segment data, then index records. The index starts at byte `8 + Size` where `Size` is from the manifest entry. Fragment keys include a UID to prevent overwrites during leader elections.
@@ -84,6 +88,10 @@ The library providing the streaming subsystem for RabbitMQ. See [github.com/rabb
 
 The operation that makes uploaded fragments authoritative in the remote tier. The persist sequence is: PUT the manifest root to S3, then write the root UID to Khepri with an optimistic lock. Only after a successful persist do fragments become visible to consumers, retention can advance, and the range table updates. This is a remote tier concept. See also: Commit offset.
 
+## Reconciliation
+
+What the remote replica reader does on start: it compares the manifest's epoch history with the writer's log by the rules Osiris applies to a replica's log, then keeps the manifest, truncates it, or discards it, and commits the result in its own epoch. See [manifest.md](./manifest.md#resolving-the-manifest). Not to be confused with the periodic reconciler or Continuous Membership Reconciliation, which re-attach readers and manage stream membership.
+
 ## Record
 
 The smallest unit of user data in a stream. Corresponds to an individual message published to RabbitMQ.
@@ -127,6 +135,10 @@ Internal binary identifier for a stream, e.g. `<<"__stream-01_174525210568295293
 ## Tracking data
 
 Producer and consumer metadata used for message deduplication and server-side offset tracking. Stored as a snapshot chunk at the start of each segment, with delta chunks for edits within a segment.
+
+## Truncation
+
+Cutting the tail of the manifest after the last chunk it shares with a new writer's timeline. Entries after the cut are dropped, a fragment that spans it is replaced by a new fragment object holding its prefix, and the groups that hold that fragment are replaced. Retention removes a prefix of the remote tier; truncation removes a suffix. See [manifest.md](./manifest.md#resolving-the-manifest).
 
 ## UID
 

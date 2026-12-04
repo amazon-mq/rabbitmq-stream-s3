@@ -34,7 +34,7 @@ The plugin hooks into Osiris at two points:
 
 ## Key properties
 
-- The local log is authoritative. If the local timeline diverges from what is in S3 (epoch change, data directory reset), the remote tier is truncated to match. Availability of the local write path is never sacrificed for remote tier consistency.
+- The local log is authoritative. If the local timeline diverges from what is in S3 (epoch change, data directory reset), the remote tier follows it as a replica's log would: the divergent tail is cut, or the remote tier is discarded when it shares no chunk with the local log. Availability of the local write path is never sacrificed for remote tier consistency.
 - The write path never blocks on S3. Uploads happen asynchronously. S3 outages do not affect publishing or replication.
 - Local retention runs independently. If local retention deletes data before it is uploaded, the remote tier has a gap. Consumers are repositioned at the oldest available offset, same as vanilla streaming retention.
 - The manifest uses optimistic concurrency control via Khepri. Competing writers (during leader elections) cannot corrupt each other's uploads because fragment keys include random UIDs.

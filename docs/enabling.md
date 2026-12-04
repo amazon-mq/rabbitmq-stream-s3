@@ -49,7 +49,7 @@ When the plugin starts on a node that already has running streams, it discovers 
 
 **Existing data on local disk is uploaded.** The replica reader walks the local log from offset 0 and produces fragments as if those chunks had just been written. After enabling on a stream that has, say, 10 GiB on disk, expect a burst of upload activity until the replica reader catches up to the writer's current position.
 
-The only data that is not recovered is data already deleted by local retention before the plugin was enabled. If retention has reclaimed the start of the log, the replica reader detects this on its first read attempt (`{offset_out_of_range, {LocalFirst, _}}` from osiris), accepts the gap, and resumes from the oldest offset still on disk. The metric `rabbitmq_stream_s3_local_log_ahead_recoveries` increments in that case.
+The only data that is not recovered is data already deleted by local retention before the plugin was enabled. If retention has reclaimed the start of the log, the replica reader detects this when it reconciles the manifest with the local log on start (the local log's first offset is past the manifest's next offset), accepts the gap, and resumes from the oldest offset still on disk. The metric `rabbitmq_stream_s3_local_log_ahead_recoveries` increments in that case.
 
 If you need a clean baseline with no uploaded backlog, create new streams after enabling the plugin. Existing streams will progressively migrate as the replica reader works through their local data.
 

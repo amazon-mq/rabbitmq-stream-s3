@@ -186,14 +186,15 @@ Each stream on the writer node has exactly one replica reader. Its lifecycle:
 
 1. **Spawn.** Started by the hook (or discovery) under the replica reader supervisor.
 2. **Resolve manifest.** Fetches the current manifest state to determine where to resume uploading. If S3 is unreachable, retries with backoff. The writer is unaffected.
-3. **Open data reader.** Calls `osiris_writer:init_data_reader/3` starting at the manifest's `next_offset`.
-4. **Drain loop.** On each `{osiris_offset, ...}` notification, reads committed chunk headers via `osiris_log:read_header/1`. Accumulates metadata in the fragment assembly.
-5. **Cut.** When the assembly reaches the size target (default 64 MiB), the fragment is sealed. The core assigns a reference and returns a `{submit_transfer, ...}` effect. On a brand-new stream the very first cut instead returns a `{write_anchor, ...}` effect and holds the fragment's submit: the shell writes the per-stream anchor to Khepri, and the core releases the held submits only once the anchor is durable, so no S3 object can exist under a prefix whose anchor is absent (this is what makes deleted-stream GC safe; see [operations.md](./operations.md#safety-guarantee-the-anchor)). A reader resuming an established stream already has the anchor and skips this step.
-6. **Submit.** The shell submits the transfer to the governor. The drain loop continues immediately without waiting for the upload to complete.
-7. **Transfer complete.** The governor reports completion. The core applies the completion in cut order (buffering out-of-order arrivals). When a contiguous prefix of completions is ready, they are applied to the in-memory manifest.
-8. **Durable persist.** When the persist threshold is reached (N fragments applied, or timer fires), the shell spawns a task that PUTs the manifest root to S3 and writes to Khepri (optimistic lock).
-9. **Commit complete.** On success: update the manifest cache, advance the range table, broadcast edits to replicas, evaluate local and remote retention.
-10. **Re-register.** Registers an offset listener for the next committed offset and returns to step 4.
+3. **Reconcile.** Compares the manifest with the writer's log (`osiris_writer:overview/1`) by the rules Osiris applies to a replica's log, cuts or discards any part of it that is not on the writer's timeline, and commits the result in the writer's epoch. Only then is the manifest cached on this node and synced to replicas. See [manifest.md](./manifest.md#resolving-the-manifest).
+4. **Open data reader.** Calls `osiris_writer:init_data_reader/3` starting at the manifest's `next_offset`, with the manifest's last chunk as the previous chunk so that Osiris checks it against the log.
+5. **Drain loop.** On each `{osiris_offset, ...}` notification, reads committed chunk headers via `osiris_log:read_header/1`. Accumulates metadata in the fragment assembly.
+6. **Cut.** When the assembly reaches the size target (default 64 MiB), the fragment is sealed. The core assigns a reference and returns a `{submit_transfer, ...}` effect. On a brand-new stream the very first cut instead returns a `{write_anchor, ...}` effect and holds the fragment's submit: the shell writes the per-stream anchor to Khepri, and the core releases the held submits only once the anchor is durable, so no S3 object can exist under a prefix whose anchor is absent (this is what makes deleted-stream GC safe; see [operations.md](./operations.md#safety-guarantee-the-anchor)). A reader resuming an established stream already has the anchor and skips this step.
+7. **Submit.** The shell submits the transfer to the governor. The drain loop continues immediately without waiting for the upload to complete.
+8. **Transfer complete.** The governor reports completion. The core applies the completion in cut order (buffering out-of-order arrivals). When a contiguous prefix of completions is ready, they are applied to the in-memory manifest.
+9. **Durable persist.** When the persist threshold is reached (N fragments applied, or timer fires), the shell spawns a task that PUTs the manifest root to S3 and writes to Khepri (optimistic lock).
+10. **Commit complete.** On success: update the manifest cache, advance the range table, broadcast edits to replicas, evaluate local and remote retention.
+11. **Re-register.** Registers an offset listener for the next committed offset and returns to step 5.
 
 The replica reader monitors the writer. On writer DOWN it stops. It does not delete remote data on DOWN because writer DOWN can mean leadership transfer, not stream deletion. Stream deletion is handled by the Khepri trigger.
 

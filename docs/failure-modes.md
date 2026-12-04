@@ -90,7 +90,38 @@ manifest of [F, M), deleting K objects, and restarting from the local log at N
 
 **Mitigation.** None. The replica reader handles this automatically on startup.
 
-**Resolution.** The replica reader commits the reconciled manifest, deletes the objects it no longer references through the reaper, and resumes uploading from its new next offset. A fragment that spans the cut is replaced by a new object holding its prefix. An empty local log on the new leader is treated like any other log: the manifest shares no chunk with it and is discarded. A crash between the commit and the deletes leaves the objects in S3 until the stream's first offset passes them.
+**Resolution.** The replica reader commits the reconciled manifest, deletes the objects it no longer references through the reaper, and resumes uploading from its new next offset. A fragment that spans the cut is replaced by a new object holding its prefix. An empty local log on the new leader is treated like any other log: the manifest shares no chunk with it and is discarded (see below). A crash between the commit and the deletes leaves the objects in S3 until the stream's first offset passes them.
+
+### When the new leader's log is empty
+
+If the new leader's local log is empty, the remote tier is discarded and every object of the old manifest is deleted, including history far older than anything the cluster held locally. This is intended. This section explains why.
+
+**When it happens.** The stream coordinator collects the tail (`{epoch, last chunk ID}`) of each member from a quorum and elects the member with the highest epoch, then the highest chunk ID. An empty log has no tail and sorts last, so any member with data wins. A leader with an empty log is therefore elected only when every member of the quorum that answered has an empty log:
+
+- The data directories of a majority of members were wiped or their disks replaced, for example by an operator or by provisioning that recreates nodes
+- A majority lost every local chunk at once. With tiering, local retention leaves little more than the active segment on disk, so a correlated power loss on a majority, inside the kernel's writeback window after a segment roll, can empty the logs without anything being wiped
+
+A single member restart, a single disk loss, or a minority losing data never elects an empty leader.
+
+**Why the remote tier is discarded.** The new leader numbers its chunks from 0, so the old manifest cannot be kept and extended: its offsets belong to another timeline. Osiris reaches the same decision for the local tier. When the remaining members connect to the empty leader, they receive an empty epoch history and `osiris_log:truncate_to/4` deletes their logs. Discarding the remote tier keeps it consistent with what the cluster now considers the stream, so the remote tier never serves data the cluster dropped. This follows the design rule that the local tier is authoritative.
+
+**What it costs.** In this event the remote tier can hold the only surviving copy of the stream's history, and the deletion is immediate and cannot be undone by the plugin. Before timeline reconciliation, the plugin retried while the leader's log was empty and kept the manifest. If the leader then wrote past the manifest's next offset, it appended the new timeline to the old manifest, and readers received chunks of two timelines.
+
+**Detection.** The discard log line shows an empty leader epoch history and a restart at offset 0:
+
+```
+~ts remote tier shares no chunk with the leader's timeline: discarded the
+manifest of [F, M), deleting K objects, and restarting from the local log
+at 0 (manifest epochs [...], leader epochs [])
+```
+
+`rabbitmq_stream_s3_remote_tier_ahead_recoveries` increments.
+
+**Prevention.**
+
+- Never wipe or replace the data directories of a majority of a stream's members at the same time. Replace one node's disk at a time and let its replicas resync from the leader before replacing the next
+- Spread members across independent failure domains, so that a single power event cannot take down a majority
+- To keep a recovery option for an event the plugin treats as data loss, enable bucket versioning (or an S3 lifecycle policy that retains deleted objects for a period). Deleted fragment and manifest objects then remain recoverable outside the plugin. The plugin itself does not read old versions
 
 ---
 
@@ -98,7 +129,7 @@ manifest of [F, M), deleting K objects, and restarting from the local log at N
 
 **Trigger.** A node restarts, emptying its in-memory manifest cache, and no publish follows. This is the most ordinary event in the catalog: an upgrade, a reboot, a crash-and-recover, followed by consumers reconnecting before producers do.
 
-**Impact assessment.** None. The member-init hooks mark the stream's cache row `pending` before the member finishes starting, and the replica reader's manifest resolution (writer node) or the writer's sync (replica nodes) replaces the marker moments later. A consumer that attaches inside that window has its subscription fail closed with `osiris_log_reader`'s `{error, unavailable}` and retries; it cannot be silently attached at the local floor.
+**Impact assessment.** None. The member-init hooks mark the stream's cache row `pending` before the member finishes starting, and the replica reader's reconciliation (writer node, after its fencing commit) or the writer's sync (replica nodes) replaces the marker moments later. A consumer that attaches inside that window has its subscription fail closed with `osiris_log_reader`'s `{error, unavailable}` and retries; it cannot be silently attached at the local floor.
 
 **Detection.**
 
