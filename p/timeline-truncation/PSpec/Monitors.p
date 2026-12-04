@@ -123,6 +123,14 @@ spec WitnessRecovered404 observes eReader404, eDeliver {
   }
 }
 
+/* A reader refreshes at the end of its manifest and continues on the grown
+   manifest, so the check at that refresh does not fail every reader. */
+spec WitnessExtended observes eReaderExtended {
+  start state Watching {
+    on eReaderExtended do { assert false, "Witness: the reader continued on a refreshed manifest"; }
+  }
+}
+
 /* A replica trims a chunk of the new timeline, so the epoch check does not
    stop retention for good. */
 spec WitnessReplicaTrim observes eTrim {

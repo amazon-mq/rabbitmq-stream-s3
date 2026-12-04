@@ -15,7 +15,7 @@ The new leader's replica reader truncates after chunk 2: it writes the prefix of
 Concurrently:
 
 - Each member runs manifest-driven local retention against its node's cache: trim below the manifest's last chunk, keeping the last local chunk
-- A remote reader on R2's node reads from offset 0 using R2's cache, fetches groups and fragments, and hands off to R2's local log at the end of the manifest
+- A remote reader on R2's node reads from offset 0 using R2's cache and fetches groups and fragments. At the end of the manifest it refreshes the manifest from the cache, as the real reader does when its iterator is exhausted, and continues if the manifest has grown; otherwise it hands off to R2's local log
 
 Out of scope: how the divergence arose and the choice of the cut (see `timeline-reconciliation`), GC, remote retention, and the S3 copy used to build the prefix.
 
@@ -32,7 +32,7 @@ Out of scope: how the divergence arose and the choice of the cut (see `timeline-
 - The truncation deletes removed objects after the commit
 - A fragment that spans the cut is replaced by its prefix, and its group by a new group
 - Manifest-driven local retention trims only on a cached manifest written in the member's own epoch, on the leader and on replicas
-- On a 404, the reader checks the last chunk it delivered against the refreshed manifest's epoch history, fails if it is not on that timeline, and otherwise continues at its position. The current code instead skips every fragment that starts at or below the missing one
+- Whenever the reader refreshes its manifest from the cache, on a 404 and at the end of the manifest, it checks the last chunk it delivered against the refreshed manifest's epoch history, fails if it is not on that timeline, and otherwise continues at its position. On a 404, the current code instead skips every fragment that starts at or below the missing one
 - Before handing off to the local log, the reader checks the last chunk it delivered against that log
 
 ### Monitors (`PSpec/`)
@@ -41,12 +41,13 @@ Out of scope: how the divergence arose and the choice of the cut (see `timeline-
 - `Agreement`: every manifest the new leader commits covers `[f, n)` with exactly the chunks of the new timeline
 - `ReaderConsistency`: a reader delivers offsets in order without gaps, all from one timeline, or fails
 - `QuorumOrTiered`: a committed chunk of the new timeline is never trimmed while fewer than two members hold it and the remote tier does not
-- Witnesses: a reader hits a 404, a reader fails, a reader recovers from a 404 and reads the new timeline to its end, and a replica trims a chunk of the new timeline
+- Witnesses: a reader hits a 404, a reader fails, a reader recovers from a 404 and reads the new timeline to its end, a reader continues on a manifest refreshed at the end of the old one, and a replica trims a chunk of the new timeline
 
 ## Findings
 
 - Replica retention needs the epoch check as much as the leader does. Once a replica has connected to the new leader, it holds chunks of the new timeline at offsets where its cached manifest still describes the old timeline, and trims them by offset. Those chunks are committed but not yet uploaded, so the trim leaves them on a single member (`tcNoReplicaRetentionCheck`)
 - The current 404 handling skips data: a reader that meets a deleted group or fragment continues at the next fragment of the refreshed manifest and never delivers the offsets in between (`tcSkipOn404`)
+- The real reader refreshes its manifest from the cache in two places: on a 404, and when its iterator is exhausted. Each refresh can move a reader from the old manifest to the new one, so each needs the epoch comparison. At the end of the old manifest, a reader that read chunks 0..5 of epoch 1 refreshes, finds F3 covering offset 6, and delivers chunk 6 of epoch 2 (`tcNoEpochOnExhausted`)
 - The epoch comparison on a 404 is needed on its own, not only as a backstop for the handoff check. A reader that read the old F1 (chunks 2..3) and then meets the deleted F2 continues on the refreshed manifest at offset 4, which is now in the new F3, and delivers chunk 4 of epoch 2 after chunk 3 of epoch 1 without reaching the handoff (`tcNoEpochOn404`)
 - The current handoff to the local log mixes timelines: a reader that read the old manifest to its end continues on a local log that has since been truncated and extended by the new leader (`tcNoHandoffCheck`)
 
@@ -59,11 +60,13 @@ Out of scope: how the divergence arose and the choice of the cut (see `timeline-
 | `tcNoRewrite` | fails: `Agreement violated` |
 | `tcNoReplicaRetentionCheck` | fails: `QuorumOrTiered violated` on a replica |
 | `tcSkipOn404` | fails: `ReaderConsistency violated: ... skipping data` |
-| `tcNoEpochOn404` | fails: `ReaderConsistency violated: the reader mixed timelines` |
+| `tcNoEpochOn404` | fails under PCT: `ReaderConsistency violated: the reader mixed timelines` |
+| `tcNoEpochOnExhausted` | fails under PCT: `ReaderConsistency violated: the reader mixed timelines` |
 | `tcNoHandoffCheck` | fails: `ReaderConsistency violated: the reader mixed timelines` |
 | `tcReach404` | fails: `Witness: the reader hit a 404` |
 | `tcReachReaderFailed` | fails: `Witness: the reader failed` |
 | `tcReachRecovered404` | fails: `Witness: the reader recovered from a 404 and read the new timeline to its end` |
+| `tcReachExtended` | fails: `Witness: the reader continued on a refreshed manifest` |
 | `tcReachReplicaTrim` | fails: `Witness: replica ... trimmed chunk` |
 
 The witnesses run the same configuration as `tcDesign`, so they show that the run that must hold reaches each of those paths.

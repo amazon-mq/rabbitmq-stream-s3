@@ -41,6 +41,10 @@ type Config = (
      manifest's epoch history. Without it, the reader continues at its
      position on any refreshed manifest. */
   readerEpochOn404: bool,
+  /* When the reader reaches the end of its manifest and refreshes it from the
+     cache, compare the last delivered chunk with the refreshed manifest's
+     epoch history. */
+  readerEpochOnExhausted: bool,
   /* Before handing off to the local log, check the last delivered chunk
      against it. */
   readerCheckOnHandoff: bool,
@@ -143,4 +147,5 @@ event eTrim: (member: int, chunk: Chunk);
 event eDeliver: Chunk;
 event eReaderFailed;
 event eReader404;
+event eReaderExtended;
 event eWitnessTrim: int;
