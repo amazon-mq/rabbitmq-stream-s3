@@ -259,7 +259,15 @@ The root records, for each epoch, the ID of the last chunk the manifest holds in
 - Retention does not prune the history. Its entries below `first_offset` describe chunks retention removed, so a reader that read them can still check its position against the timeline (see [read-path.md](./read-path.md), Timeline checks). The history grows by one 16-byte entry per epoch
 - Group objects and fragment entries do not carry epochs, and rebalancing does not change the history
 
-The history is not used yet. It is the input for reconciling the manifest with a new leader's log after a leader change.
+`rabbitmq_stream_s3_timeline:reconcile/3` compares the history with a leader's local log by the rules `osiris_log:truncate_to/4` applies to a replica's log, with the manifest in the role of the replica's log. The result is one of these:
+
+- `match`: every chunk in the manifest is on the leader's timeline
+- `{truncate, ChunkId}`: the chunks up to and including `ChunkId` are on the leader's timeline, and the chunks after it are not
+- `reset`: no chunk in the manifest is on the leader's timeline
+
+One case departs from Osiris: when the leader's log starts at the manifest's `next_offset`, in the epoch of the manifest's last chunk, the manifest matches, because one writer wrote both and the manifest is a prefix of the leader's log. Osiris resets a replica's log there, because the leader no longer holds the chunk that shows the overlap.
+
+A manifest that holds no chunk can keep the history of the chunks retention or a reset removed, and the last of them ends at `next_offset`. When the leader's log holds that chunk's offset, the manifest matches if the chunk is on the leader's timeline and resets otherwise. Without that, it matches when its `next_offset` is the leader's first or next offset, unless the leader's log starts in an epoch older than the history's last, and resets otherwise, because another offset may not be a chunk boundary on the leader's timeline. The replica reader does not call `reconcile/3` yet.
 
 ### Resolving the manifest
 
