@@ -47,6 +47,14 @@
   [opts]
   (set (remove str/blank? (str/split (or (:faults opts) "") #","))))
 
+(defn restarts-writers?
+  "Whether an enabled fault restarts stream writers, so that producers recover
+  and re-publish their unconfirmed messages: leader-move moves leaders,
+  member-churn's delete_replica restarts every member, and split-commit kills a
+  leader."
+  [opts]
+  (boolean (some #{"leader-move" "member-churn" "split-commit"} (faults opts))))
+
 ;; ---------------------------------------------------------------------------
 ;; Toxiproxy admin API (reached from the control node at toxiproxy:8474)
 ;; ---------------------------------------------------------------------------

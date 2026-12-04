@@ -13,9 +13,16 @@
   the publishingId from a per-key counter, and serialize the send call under a
   per-key lock. With a single writer to a stream that starts empty and sends
   issued in counter order, the broker-assigned offset equals the publishingId,
-  which is the offset we return. The producers are named, so the broker
-  deduplicates by publishingId and the messages the client re-publishes when it
-  recovers a producer are stored at most once.
+  which is the offset we return.
+
+  Under faults that restart stream writers (:named-producers? in the test map)
+  the producers are named, so the broker deduplicates by publishingId and the
+  messages the client re-publishes when it recovers a producer are stored at
+  most once. A named producer also makes osiris write a tracking snapshot chunk
+  at every segment roll. The chunk takes an offset, so with our small segments
+  the true offsets soon run ahead of the publishingIds. Producers are left
+  unnamed otherwise, which keeps the equality and the kafka offset analyzers
+  authoritative.
 
   This equality holds only ABSENT a leader move: a leader move triggers producer
   recovery, after which the publishingId drifts from the true offset (a failed
@@ -94,7 +101,8 @@
 ;; A named producer makes the broker deduplicate by publishingId: when the
 ;; client recovers a producer it re-publishes its unconfirmed messages, and the
 ;; broker drops those it already stored. Each stream has one producer, so the
-;; name only needs to be unique per stream.
+;; name only needs to be unique per stream. Only used with :named-producers?
+;; (see the ns docstring).
 (defn- producer-name [k] (str "jepsen-producer-" k))
 
 ;; ---------------------------------------------------------------------------
@@ -187,14 +195,14 @@
                      (.create)))
     (swap! declared-streams conj k)))
 
-(defn get-producer [env k]
+(defn get-producer [env named? k]
   (or (@shared-producers k)
       (locking shared-producers
         (or (@shared-producers k)
             (do (ensure-stream! env k)
                 (let [p (with-retry
                           #(-> env (.producerBuilder)
-                               (.name (producer-name k))
+                               (cond-> named? (.name (producer-name k)))
                                (.stream (stream-name k))
                                (.build)))]
                   (swap! shared-producers assoc k p)
@@ -215,8 +223,8 @@
   offset. Under the leader-move nemesis the publishingId drifts from the true
   offset, so the durability checker, not these send offsets, is authoritative for
   loss (see the ns docstring)."
-  [env k v]
-  (let [producer (get-producer env k)
+  [env named? k v]
+  (let [producer (get-producer env named? k)
         counter  (get-counter k)
         latch    (CountDownLatch. 1)
         ok       (AtomicBoolean. false)
@@ -393,7 +401,7 @@
 
       :send
       (let [results (mapv (fn [[_ k v]]
-                            [:send k [(publish-at-offset! env k v) v]])
+                            [:send k [(publish-at-offset! env (:named-producers? test) k v) v]])
                           (:value op))]
         (assoc op :type :ok :value results))
 

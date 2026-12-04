@@ -52,7 +52,7 @@
 (defn streams3-test
   [opts]
   (nem/validate-faults! opts)
-  (let [opts (cond-> opts
+  (let [opts (cond-> (assoc opts :named-producers? (nem/restarts-writers? opts))
                (and (nil? (:stream-cluster-size opts))
                     (contains? (nem/faults opts) "split-commit"))
                (assoc :stream-cluster-size 3))
@@ -74,19 +74,16 @@
                     {:perf     (checker/perf)
                      :timeline (timeline/html)
                      ;; The kafka workload checker is authoritative on its own,
-                     ;; except when a fault restarts the stream's writer: producer
-                     ;; recovery then drifts our send offsets (see client.clj), so
-                     ;; its offset-consistency analyzers go red on artifacts. Both
-                     ;; leader-move and member-churn do this — the latter because
-                     ;; the coordinator's delete_replica stops and restarts every
-                     ;; member, not just the removed one. We downgrade the checker
-                     ;; to advisory in those cases and let the durability checker
-                     ;; carry the safety verdict.
+                     ;; except when a fault restarts the stream's writer. Producer
+                     ;; recovery then drifts our send offsets, and the named
+                     ;; producers used for those faults make osiris write a
+                     ;; tracking snapshot, which takes an offset, at every segment
+                     ;; roll (see client.clj). Either way its offset-consistency
+                     ;; analyzers go red on artifacts, so we downgrade the checker
+                     ;; to advisory and let the durability checker carry the
+                     ;; safety verdict.
                      :workload (s3-checker/downgrade-when
-                                 (fn [t] (let [fs (nem/faults t)]
-                                           (or (contains? fs "leader-move")
-                                               (contains? fs "member-churn")
-                                               (contains? fs "split-commit"))))
+                                 :named-producers?
                                  (:checker wl))
                      ;; Authoritative no-loss / no-duplicate via an end-to-end
                      ;; read, sound even when send offsets are unreliable.

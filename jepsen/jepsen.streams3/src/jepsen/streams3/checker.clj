@@ -80,11 +80,12 @@
                               vals    (map second pairs)
                               present (set vals)
                               lost    (sort (remove present vs))
-                              ;; Every workload value, acknowledged or not: the
-                              ;; producers are named, so the broker deduplicates
-                              ;; the messages a recovering producer re-publishes.
-                              ;; Negative values are written by the split-commit
-                              ;; nemesis, not by the workload.
+                              ;; Every workload value, acknowledged or not: under
+                              ;; faults that restart writers the producers are
+                              ;; named, so the broker deduplicates the messages a
+                              ;; recovering producer re-publishes. Negative values
+                              ;; are written by the split-commit nemesis, not by
+                              ;; the workload.
                               dups    (->> vals frequencies
                                            (keep (fn [[v c]] (when (and (> c 1) (not (neg? v))) v)))
                                            sort)
