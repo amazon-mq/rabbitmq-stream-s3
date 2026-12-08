@@ -1646,11 +1646,17 @@ truncation_io(StreamId) ->
         end,
         write_prefix => fun(#fragment_ref{offset = Offset} = Ref, Length, IndexRecords) ->
             Key = rabbitmq_stream_s3:fragment_key(StreamId, Ref),
+            %% The prefix can be a whole fragment, so give it an upload's time
+            %% rather than the default for small requests.
+            Opts = #{timeout => rabbitmq_stream_s3_config:segment_upload_timeout()},
             maybe
-                {ok, Prefix} ?= rabbitmq_stream_s3_api:get_range(Key, {0, Length - 1}),
+                {ok, Prefix} ?= rabbitmq_stream_s3_api:get_range(Key, {0, Length - 1}, Opts),
                 Uid = rabbitmq_stream_s3:uid(),
                 NewKey = rabbitmq_stream_s3:fragment_key(StreamId, Offset, Uid),
-                ok ?= rabbitmq_stream_s3_api:put(NewKey, <<Prefix/binary, IndexRecords/binary>>),
+                ok ?=
+                    rabbitmq_stream_s3_api:put(
+                        NewKey, <<Prefix/binary, IndexRecords/binary>>, Opts
+                    ),
                 {ok, Uid}
             end
         end,
