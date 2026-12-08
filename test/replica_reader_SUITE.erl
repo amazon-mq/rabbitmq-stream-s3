@@ -447,7 +447,7 @@ retained_segments(Segments, Config) ->
     [S || S <- Segments, S >= Holder].
 
 sync_triggers_local_retention_on_idle_replica(Config) ->
-    {Segments, Member} = sync_replica_in_epoch(Config, 1),
+    {Segments, Member, _Counter} = sync_replica_in_epoch(Config, 1),
     %% The sync alone (no edits, no new writes) reclaims the older local
     %% segments, keeping the one that holds the manifest's last chunk.
     ?awaitMatch(
@@ -462,8 +462,13 @@ sync_triggers_local_retention_on_idle_replica(Config) ->
 %% after a leader change its chunks at those offsets may not be the chunks the
 %% manifest describes.
 replica_keeps_segments_for_a_manifest_of_another_epoch(Config) ->
-    {Segments, Member} = sync_replica_in_epoch(Config, 2),
-    timer:sleep(500),
+    {Segments, Member, Counter} = sync_replica_in_epoch(Config, 2),
+    %% The retention run sets the member's segment count when it completes.
+    ?awaitMatch(
+        N when N =:= length(Segments),
+        counters:get(Counter, ?C_OSIRIS_LOG_SEGMENTS),
+        5000
+    ),
     ?assertEqual(Segments, list_segment_offsets(Config)),
     exit(Member, kill).
 
@@ -512,7 +517,7 @@ sync_replica_in_epoch(Config, MemberEpoch) ->
     ]),
     Covering = Manifest#manifest{next_offset = NextOffset},
     ok = rabbitmq_stream_s3_manifest_replica:sync(StreamId, 0, 1, Covering),
-    {Segments, Member}.
+    {Segments, Member, Counter}.
 
 message_count_reflects_remote_tier(Config) ->
     StreamId = ?config(stream_id, Config),
