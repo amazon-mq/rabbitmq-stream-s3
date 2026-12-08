@@ -84,7 +84,7 @@ reconcile(
     case LeaderRange of
         {LeaderFirst, LeaderLast} when LastChId >= LeaderFirst, LastChId =< LeaderLast ->
             %% The leader holds that chunk's offset, so it decides.
-            case on_timeline({LastE, LastChId}, LeaderEpochs) of
+            case on_timeline({LastE, LastChId}, lists:sort(LeaderEpochs)) of
                 true -> match;
                 false -> reset
             end;

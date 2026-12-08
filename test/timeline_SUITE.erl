@@ -144,6 +144,11 @@ empty_manifest_with_history_follows_it(_Config) ->
     ?assertEqual(match, reconcile(M, {10, 29}, [{2, 29}])),
     %% The leader's chunk 29 is in another epoch.
     ?assertEqual(reset, reconcile(M, {20, 49}, [{1, 25}, {3, 49}])),
+    %% The leader's epochs in any order.
+    ?assertEqual(match, reconcile(M, {20, 49}, [{3, 49}, {2, 35}])),
+    %% The leader's log starts at chunk 29, which local retention keeps.
+    ?assertEqual(match, reconcile(M, {29, 49}, [{2, 35}, {3, 49}])),
+    ?assertEqual(reset, reconcile(M, {29, 49}, [{1, 29}, {3, 49}])),
     %% The leader no longer holds chunk 29: the position rule applies.
     ?assertEqual(match, reconcile(M, {30, 49}, [{2, 35}, {3, 49}])),
     %% Unless its log starts in an older epoch.
