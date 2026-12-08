@@ -286,10 +286,47 @@ plugin_disable_reenable(Config) ->
         5000
     ),
 
+    %% Disabling unsets both Osiris hooks and unloads the plugin's modules, so
+    %% Osiris must not call them.
+    [
+        begin
+            ?awaitMatch(
+                undefined,
+                rabbit_ct_broker_helpers:rpc(Config, I, application, get_env, [osiris, log_hooks]),
+                5000
+            ),
+            ?awaitMatch(
+                undefined,
+                rabbit_ct_broker_helpers:rpc(Config, I, application, get_env, [osiris, log_reader]),
+                5000
+            ),
+            ?assertEqual(
+                false,
+                rabbit_ct_broker_helpers:rpc(Config, I, code, is_loaded, [
+                    rabbitmq_stream_s3_log_reader
+                ])
+            )
+        end
+     || I <- lists:seq(0, length(Nodes) - 1)
+    ],
+
     %% Stream still works without the plugin.
     N2 = 3,
     [publish(Ch, QName, Payload) || _ <- lists:seq(1, N2)],
     true = amqp_channel:wait_for_confirms(Ch, 30),
+
+    %% Osiris's own reader serves consumers from the start and at the tail.
+    {ok, S, C0} = stream_test_utils:connect(Config, 0),
+    {ok, C1} = stream_test_utils:subscribe(S, C0, QName, 1, 10000, #{}, first),
+    ?assertEqual(N1 + N2, length(receive_messages(S, C1, 1, N1 + N2))),
+    gen_tcp:close(S),
+    {ok, ST, CT0} = stream_test_utils:connect(Config, 0),
+    {ok, CT1} = stream_test_utils:subscribe(ST, CT0, QName, 1, 10000, #{}, next),
+    publish(Ch, QName, Payload),
+    true = amqp_channel:wait_for_confirms(Ch, 30),
+    ?assertEqual([Payload], receive_messages(ST, CT1, 1, 1)),
+    gen_tcp:close(ST),
+    N3 = 1,
 
     %% Re-enable the plugin on all nodes.
     [
@@ -311,7 +348,7 @@ plugin_disable_reenable(Config) ->
     ),
 
     %% All data (including what was published while disabled) gets uploaded.
-    Total = N1 + N2,
+    Total = N1 + N2 + N3,
     ok = await_offset(Config, WriterNode, StreamId, Total),
 
     %% Remote + local tiers cover the full stream range.
