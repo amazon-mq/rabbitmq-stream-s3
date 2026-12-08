@@ -37,7 +37,8 @@ it starts and hands it back with every frame.
 - `{set_timer, Kind, Duration}` - schedule that backoff kind's retry timer
 - `{cancel_timers, all}` - drop every armed retry timer, and any `retry` event
   an already-fired one has left in the shell's mailbox
-- `{refresh_iterator, Offset}` - rebuild iterator past the given offset
+- `{refresh_iterator, Offset | FragmentRef}` - rebuild iterator past the given
+  offset, or past the given fragment if it is still there
 - `{observe, Kind}` - report a notable read-path event for metrics
 - `{fatal_error, Reason}` - a non-retryable error is stopping the reader; report it (log + metric) before `stop`
 - `stop` - shut down the remote reader
@@ -269,7 +270,7 @@ budget would fix. See `room/1` and "concurrency control".
     | {cancel_requests, all}
     | {set_timer, backoff(), pos_integer()}
     | {cancel_timers, all}
-    | {refresh_iterator, osiris:offset()}
+    | {refresh_iterator, osiris:offset() | #fragment_ref{}}
     | {observe, observe_kind() | {stall, stall_reason()}}
     | {fatal_error, term()}
     | stop.
@@ -857,8 +858,10 @@ not_found_refresh(#state{peeks = Peeks0, peek_tail = Tail0} = State0) ->
     {Peeks, Tail, _Attempted} = peek_next_fragment(State0, Peeks0, Tail0),
     State = State0#state{peeks = Peeks, peek_tail = Tail},
     case peek_head(Peeks, Tail) of
-        {ok, #fragment_ref{offset = NotFoundOffset}, _Advanced} ->
-            {State, [{refresh_iterator, NotFoundOffset}]};
+        {ok, #fragment_ref{} = NotFound, _Advanced} ->
+            %% The fragment itself, not just its offset: after a truncation a
+            %% new fragment can start at its offset, and must not be skipped.
+            {State, [{refresh_iterator, NotFound}]};
         none ->
             {State, [{refresh_iterator, current_fragment_offset(State)}]};
         {failed, Backoff} ->

@@ -729,14 +729,14 @@ execute_effect({cancel_timers, all}, PoolBusy, #state{retry_timers = Timers} = S
     maps:foreach(fun(_Kind, {Timer, _Token}) -> cancel_retry_timer(Timer) end, Timers),
     {State#state{retry_timers = #{}}, PoolBusy};
 execute_effect(
-    {refresh_iterator, NotFoundOffset},
+    {refresh_iterator, NotFound},
     PoolBusy,
     #state{stream = StreamId, core = Core0, last = Last} = State0
 ) ->
     %% Cancel in-flight requests. The core will reinitialize at a new fragment.
     State1 = cancel_all_requests(State0),
     %% Synchronous local lookup. Rebuild iterator past the 404'd offset.
-    case refresh_iterator(StreamId, NotFoundOffset, Last) of
+    case refresh_iterator(StreamId, NotFound, Last) of
         {timeline_changed, Epochs} ->
             %% The manifest no longer holds the chunks this reader delivered:
             %% a new leader cut or discarded them. Continuing would deliver
@@ -827,9 +827,11 @@ served_chunk(_Result, #state{last = Last}) ->
     Last.
 
 %% Rebuild the fragment iterator from the manifest cache, advancing past
-%% the given offset (the fragment known to be 404). The refreshed manifest is
-%% only followed if the last chunk this reader served is on its timeline.
-refresh_iterator(StreamId, NotFoundOffset, Last) ->
+%% the given offset, or the given fragment (known to be 404). The refreshed
+%% manifest is only followed if the last chunk this reader served is on its
+%% timeline.
+refresh_iterator(StreamId, NotFound, Last) ->
+    NotFoundOffset = not_found_offset(NotFound),
     %% A resolved row is never downgraded, so an unresolved (pending, or
     %% missing entirely) row mid-read means the row was released: the member
     %% is going down and this reader is about to die with it. end_of_manifest
@@ -846,18 +848,19 @@ refresh_iterator(StreamId, NotFoundOffset, Last) ->
         resolved => fun
             (#manifest{epochs = Epochs} = Manifest) when Last =/= undefined ->
                 case rabbitmq_stream_s3_timeline:on_timeline(Last, Epochs) of
-                    true -> refresh_iterator1(StreamId, NotFoundOffset, Manifest);
+                    true -> refresh_iterator1(StreamId, NotFound, Manifest);
                     false -> {timeline_changed, Epochs}
                 end;
             (Manifest) ->
-                refresh_iterator1(StreamId, NotFoundOffset, Manifest)
+                refresh_iterator1(StreamId, NotFound, Manifest)
         end,
         pending => Released
     }).
 
 refresh_iterator1(
-    StreamId, NotFoundOffset, #manifest{first_offset = First, next_offset = Next} = Manifest
+    StreamId, NotFound, #manifest{first_offset = First, next_offset = Next} = Manifest
 ) ->
+    NotFoundOffset = not_found_offset(NotFound),
     %% This refresh runs in the reader, so its walk is on the same critical path
     %% the look-ahead is, and the iterator it produces is the one the look-ahead
     %% then walks. Both want the probing fetch rather than the patient one.
@@ -867,8 +870,13 @@ refresh_iterator1(
     %% Advance past the 404'd fragment.
     Iterator =
         case rabbitmq_stream_s3_fragment_iterator:next(Iterator0) of
-            {ok, #fragment_ref{offset = O}, It} when O =< NotFoundOffset -> It;
-            _ -> Iterator0
+            {ok, Ref, It} ->
+                case skip_on_refresh(Ref, NotFound) of
+                    true -> It;
+                    false -> Iterator0
+                end;
+            _ ->
+                Iterator0
         end,
     %% Check if there's anything after.
     Result =
@@ -885,6 +893,23 @@ refresh_iterator1(
         {iterator, _} -> Iterator;
         end_of_manifest -> end_of_manifest
     end.
+
+not_found_offset(#fragment_ref{offset = Offset}) -> Offset;
+not_found_offset(Offset) -> Offset.
+
+%% Whether the refreshed iterator's first fragment is the one to advance past.
+%% Given the 404'd fragment itself, one at its offset with another UID is a new
+%% fragment written there after a truncation, and is read.
+skip_on_refresh(#fragment_ref{offset = O}, #fragment_ref{offset = NotFoundOffset}) when
+    O < NotFoundOffset
+->
+    true;
+skip_on_refresh(#fragment_ref{offset = O, uid = Uid}, #fragment_ref{offset = O, uid = Uid}) ->
+    true;
+skip_on_refresh(#fragment_ref{}, #fragment_ref{}) ->
+    false;
+skip_on_refresh(#fragment_ref{offset = O}, NotFoundOffset) ->
+    O =< NotFoundOffset.
 
 maybe_stop(#state{stopping = true} = State) ->
     {stop, normal, State};
@@ -1127,5 +1152,29 @@ call_timeout_exceeds_the_deadline_at_every_size_test() ->
             {0, 0}
         ]
     ).
+
+%% A truncation on a fragment boundary dropped fragment H at 100 and the leader
+%% then uploaded G at the same offset. A reader whose prefetch of H 404'd must
+%% land on G, not skip it (issue #397).
+refresh_reads_a_new_fragment_at_the_404_offset_test() ->
+    Entry = fun(Offset, Uid) -> ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_FRAGMENT, 100, Uid) end,
+    Manifest = #manifest{
+        first_offset = 0,
+        next_offset = 300,
+        entries = <<(Entry(0, 1))/binary, (Entry(100, 3))/binary, (Entry(200, 4))/binary>>
+    },
+    First = fun(NotFound) ->
+        {ok, #fragment_ref{offset = O, uid = U}, _} =
+            rabbitmq_stream_s3_fragment_iterator:next(
+                refresh_iterator1(<<"s">>, NotFound, Manifest)
+            ),
+        {O, U}
+    end,
+    %% H is gone: G, at its offset with another UID, is read.
+    ?assertEqual({100, 3}, First(#fragment_ref{offset = 100, uid = 2, size = 100})),
+    %% The 404'd fragment is still listed: it is skipped.
+    ?assertEqual({200, 4}, First(#fragment_ref{offset = 100, uid = 3, size = 100})),
+    %% Given only an offset, the fragment at it is skipped, as before.
+    ?assertEqual({200, 4}, First(100)).
 
 -endif.
