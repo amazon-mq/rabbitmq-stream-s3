@@ -22,6 +22,7 @@ groups() ->
             consumer_reads_across_tiers,
             leadership_transfer_continues_upload,
             plugin_disable_reenable,
+            plugin_crash_keeps_log_reader,
             prometheus_metrics,
             bucket_monitor_reports_accessible
         ]},
@@ -361,6 +362,81 @@ plugin_disable_reenable(Config) ->
 %% -------------------------------------------------------------------
 %% Helpers
 %% -------------------------------------------------------------------
+
+%% The plugin's top supervisor exits on its own on the writer's node. The
+%% plugin keeps its log reader, which still serves reads at or above the local
+%% floor from the local log, and fails reads that need the remote tier closed
+%% instead of moving them up to the local floor.
+plugin_crash_keeps_log_reader(Config) ->
+    QName = <<"crash_keeps_log_reader">>,
+    Ch = rabbit_ct_client_helpers:open_channel(Config),
+    stream_declare(Ch, QName),
+    #'confirm.select_ok'{} = amqp_channel:call(Ch, #'confirm.select'{}),
+    Payload = binary:copy(<<0>>, 600),
+    N = 3,
+    [publish(Ch, QName, Payload) || _ <- lists:seq(1, N)],
+    true = amqp_channel:wait_for_confirms(Ch, 30),
+    #{stream_id := StreamId, writer_node := WriterNode} = get_stream_info(Config, QName),
+    ok = await_offset(Config, WriterNode, StreamId, N),
+    Idx = node_index(Config, WriterNode),
+
+    ok = rabbit_ct_broker_helpers:rpc(Config, WriterNode, ?MODULE, kill_plugin_supervisor, []),
+    ?awaitMatch(
+        false,
+        lists:keymember(
+            rabbitmq_stream_s3,
+            1,
+            rabbit_ct_broker_helpers:rpc(Config, WriterNode, application, which_applications, [])
+        ),
+        5000
+    ),
+    ?awaitMatch(
+        undefined,
+        rabbit_ct_broker_helpers:rpc(Config, WriterNode, application, get_env, [osiris, log_hooks]),
+        5000
+    ),
+    ?assertEqual(
+        {ok, rabbitmq_stream_s3_log_reader},
+        rabbit_ct_broker_helpers:rpc(Config, WriterNode, application, get_env, [osiris, log_reader])
+    ),
+
+    %% Offset 0 is the local floor, so it is served locally.
+    {ok, S, C0} = stream_test_utils:connect(Config, Idx),
+    {ok, C1} = stream_test_utils:subscribe(S, C0, QName, 1, 10000, #{}, 0),
+    ?assertEqual(N, length(receive_messages(S, C1, 1, N))),
+    gen_tcp:close(S),
+    %% So is the tail.
+    {ok, ST, CT0} = stream_test_utils:connect(Config, Idx),
+    {ok, CT1} = stream_test_utils:subscribe(ST, CT0, QName, 1, 10000, #{}, next),
+    publish(Ch, QName, Payload),
+    true = amqp_channel:wait_for_confirms(Ch, 30),
+    ?assertEqual([Payload], receive_messages(ST, CT1, 1, 1)),
+    gen_tcp:close(ST),
+    %% Where the stream begins depends on the remote tier, which is unknown
+    %% without the plugin, so `first' fails closed.
+    {ok, S2, C3} = stream_test_utils:connect(Config, Idx),
+    ?assertError(_, stream_test_utils:subscribe(S2, C3, QName, 1, 10000, #{}, first)),
+    catch gen_tcp:close(S2),
+
+    %% Starting the plugin again re-attaches the stream.
+    ok = rabbit_ct_broker_helpers:rpc(Config, WriterNode, application, start, [rabbitmq_stream_s3]),
+    ?awaitMatch(
+        Pid when is_pid(Pid),
+        rabbit_ct_broker_helpers:rpc(
+            Config, WriterNode, rabbitmq_stream_s3_registry, whereis_name, [{StreamId, WriterNode}]
+        ),
+        5000
+    ),
+    ok = await_offset(Config, WriterNode, StreamId, N + 1),
+    amqp_channel:call(Ch, #'queue.delete'{queue = QName}),
+    ok.
+
+%% Runs on the broker node. `kill' cannot be trapped, as a crash cannot.
+kill_plugin_supervisor() ->
+    Pid = whereis(rabbitmq_stream_s3_sup),
+    true = is_pid(Pid),
+    exit(Pid, kill),
+    ok.
 
 prometheus_metrics(Config) ->
     QName = <<"prometheus_test_stream">>,
