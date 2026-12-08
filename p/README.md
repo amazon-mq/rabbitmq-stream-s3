@@ -6,7 +6,7 @@ Models are built one seam at a time. A model is only trusted once it reproduces 
 
 ## Invariant coverage
 
-The models target five numbered global invariants of the tiered-storage design, plus supporting lifecycle, stream-deletion, and foundation properties:
+The models target five numbered global invariants of the tiered-storage design, plus supporting lifecycle, stream-deletion, foundation, and timeline properties:
 
 | Invariant | Property | Models |
 | --- | --- | --- |
@@ -14,10 +14,11 @@ The models target five numbered global invariants of the tiered-storage design, 
 | INV#2 | no dangling reference (GC never deletes a live object) | `gc-reset`, `gc-leading-group`, `gc-reset-leading-group`, `gc-reset-multinode`, `gc-decision` |
 | INV#3 | no unbounded leak (liveness) | `orphan-leak`, `trimmed-segment`, `manifest-replica-lifecycle` |
 | INV#4 | tier resolution total and gap-free | `read-resolution`, `tier-routing` |
-| INV#5 | monotonic frontier except a labeled reset | `gc-reset`, `gc-reset-leading-group`, `gc-reset-multinode` |
+| INV#5 | monotonic frontier except a labeled reset (a truncation after a leader change lowers only the next offset) | `gc-reset`, `gc-reset-leading-group`, `gc-reset-multinode` |
 | lifecycle | per-node replica state is released when a reader exits | `manifest-replica-lifecycle` |
 | stream deletion | a deleted stream's objects are reclaimed and a live stream is never reaped | `delete-stream-anchor` |
 | foundation | epoch monotonicity and split-brain safety | `writer-fencing` |
+| timeline | after a leader change the manifest follows the leader's timeline, and reconciliation removes only chunks that are not on it; a truncation never leaves a dangling reference, readers never skip or mix timelines, and local retention never leaves a committed chunk below a quorum and untiered | `timeline-reconciliation`, `timeline-truncation` |
 
 The foundation row is the mechanism the others assume: `writer-fencing` proves the committed epoch is monotonic, which is what the `gc-reset` epoch axis and the durability guards rely on.
 
@@ -25,7 +26,7 @@ The foundation row is the mechanism the others assume: `writer-fencing` proves t
 
 ### `gc-reset`
 
-The durability seam: orphan GC versus a remote-tier-ahead manifest reset. Verifies that the `still_dangling/1` guard in `rabbitmq_stream_s3_gc` prevents the sweep from deleting a live fragment that a concurrent reset re-tiered below the sweep's snapshot floor. See [`gc-reset/README.md`](gc-reset/README.md).
+The durability seam: orphan GC versus a manifest reset that lowers the floor after a leader change. Verifies that the `still_dangling/1` guard in `rabbitmq_stream_s3_gc` prevents the sweep from deleting a live fragment that a concurrent reset re-tiered below the sweep's snapshot floor. See [`gc-reset/README.md`](gc-reset/README.md).
 
 ### `gc-reset-multinode`
 
@@ -33,7 +34,7 @@ The cross-node companion to `gc-reset`. The single-node model collapses every no
 
 ### `gc-reset-leading-group`
 
-The three-way interaction neither sibling exercises: a group finding flowing through `still_dangling/1`'s offset-only re-check across a remote-tier-ahead reset that installed a new leading group below the live floor. Verifies that the offset-only re-check must re-derive the leading-group carve-out from the live manifest. See [`gc-reset-leading-group/README.md`](gc-reset-leading-group/README.md).
+The three-way interaction neither sibling exercises: a group finding flowing through `still_dangling/1`'s offset-only re-check across a reset after a leader change that installed a new leading group below the live floor. Verifies that the offset-only re-check must re-derive the leading-group carve-out from the live manifest. See [`gc-reset-leading-group/README.md`](gc-reset-leading-group/README.md).
 
 ### `gc-leading-group`
 
@@ -70,6 +71,14 @@ The GC reclamation seam: the reaper tolerates partial-batch `DeleteObjects` fail
 ### `manifest-replica-lifecycle`
 
 The per-node manifest replica's lifecycle: registration and cleanup when a reader (osiris member) exits, verifying the design behind commit `cc50092`. osiris has no terminate hook, so the replica monitors the registering member and releases its context, gap sequence, and cached row on `'DOWN'`. Proves three shipped guards load-bearing (the member-`DOWN` cleanup, `is_stale_sync`, and the re-registration monitor repoint) plus a `hot`-state convergence property. Surfaces a gap the single-axis view misses: a sync that arrives after the `DOWN` re-strands a cache row with no monitor to reclaim it. Models a proposed `syncRequiresContext` guard (A2) and a resync-on-register guard (A1') that together close it. See [`manifest-replica-lifecycle/README.md`](manifest-replica-lifecycle/README.md).
+
+### `timeline-reconciliation`
+
+The leader-change seam: reconciling the committed manifest with a new leader's local log under the rules of `osiris_log:truncate_to/4`, with crashes that lose unsynced chunks, wiped members, and elections that follow `select_leader/2`. Verifies that the manifest only holds chunks on the leader's timeline and that reconciliation removes only chunks that are not on it. Proves three guards load-bearing: the timeline check that replaces opening the data reader with `empty`, the local retention gate on a new leader, and a fencing manifest write on a `MATCH`. Surfaces a gap without any fault: local retention must keep the segment that holds the manifest's last chunk, or `truncate_to/4` resets a valid manifest. Reachability witnesses show which outcomes each fault class can produce. See [`timeline-reconciliation/README.md`](timeline-reconciliation/README.md).
+
+### `timeline-truncation`
+
+The companion to `timeline-reconciliation`: carrying out a truncation once it is decided, from one fixed divergence. Covers the rewrite of a fragment and group that span the cut, deletes after the commit, replica caches that lag, manifest-driven local retention on the leader and on replicas, and a remote reader on another node that meets 404s and hands off to its local log. Proves seven guards load-bearing: deleting after the commit, rewriting the spanning fragment, the epoch check in replica retention, the check on a 404 (the current code skips data), the epoch comparison at each refresh of the reader's manifest from the cache, on a 404 and when its iterator is exhausted (without it, a reader mixes timelines inside the remote tier), and the epoch check at the handoff to the local log (the current code mixes timelines). See [`timeline-truncation/README.md`](timeline-truncation/README.md).
 
 ## Running
 

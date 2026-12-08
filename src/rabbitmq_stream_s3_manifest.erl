@@ -17,13 +17,17 @@ fragments (via tree-branch-like "group" objects, for large enough streams).
 -type t() :: #manifest{}.
 -type edit() :: #edit{}.
 -type get_group_fun() :: rabbitmq_stream_s3_fragment_iterator:get_group_fun().
+-type epochs() :: [{osiris:epoch(), osiris:offset()}].
 
--export_type([t/0, edit/0]).
+-export_type([t/0, edit/0, epochs/0]).
 
 -export([
     init/0,
     new_edit/1,
     apply_edit/2,
+    append_epochs/2,
+    serialize_root/1,
+    parse_root/1,
     is_well_formed/1,
     assert_well_formed/1,
     get_group_fun/1,
@@ -70,6 +74,73 @@ new_edit(#manifest{
     }.
 
 -doc """
+Serialize a manifest root into the binary format stored in the remote tier.
+""".
+-spec serialize_root(t()) -> binary().
+serialize_root(#manifest{
+    first_offset = FirstOffset,
+    next_offset = NextOffset,
+    first_timestamp = FirstTs,
+    first_last_timestamp = FirstLastTs,
+    total_size = TotalSize,
+    epochs = Epochs,
+    entries = Entries
+}) ->
+    NumEpochs = length(Epochs),
+    EpochsBin = <<?EPOCH_ENTRY(E, ChId) || {E, ChId} <- Epochs>>,
+    ?MANIFEST(
+        FirstOffset, NextOffset, FirstTs, FirstLastTs, TotalSize, NumEpochs, EpochsBin, Entries
+    ).
+
+-doc """
+Parse a manifest root from its binary format. The revision is not part of the
+object and is left at its default.
+
+Roots of other versions are not supported. A version 1 root has no epoch
+history, and nothing could show which timeline its chunks are on.
+""".
+-spec parse_root(binary()) -> t().
+parse_root(
+    ?MANIFEST(
+        FirstOffset, NextOffset, FirstTs, FirstLastTs, TotalSize, _NumEpochs, EpochsBin, Entries
+    )
+) ->
+    #manifest{
+        first_offset = FirstOffset,
+        next_offset = NextOffset,
+        first_timestamp = FirstTs,
+        first_last_timestamp = FirstLastTs,
+        total_size = TotalSize,
+        epochs = [{E, ChId} || <<E:64/unsigned, ChId:64/unsigned>> <= EpochsBin],
+        entries = Entries
+    };
+parse_root(<<?MANIFEST_ROOT_MAGIC, Version:32/unsigned, _/binary>>) when
+    Version =/= ?MANIFEST_ROOT_VERSION
+->
+    error({unsupported_manifest_root_version, Version}).
+
+-doc """
+Extend an epoch history with the epoch history of chunks that follow it, such
+as the chunks of a fragment being appended. The first epoch of `New` may
+continue the last epoch of `Epochs`, in which case its last chunk ID advances.
+Raises if `New` does not follow `Epochs`: an epoch below the last one, or a
+chunk ID at or below the last one.
+""".
+-spec append_epochs(epochs(), epochs()) -> epochs().
+append_epochs(Epochs, []) ->
+    Epochs;
+append_epochs([], New) ->
+    New;
+append_epochs(Epochs, [{E, ChId} | _] = New) ->
+    {LastE, LastChId} = lists:last(Epochs),
+    ?assert(E >= LastE),
+    ?assert(ChId > LastChId),
+    case E of
+        LastE -> lists:droplast(Epochs) ++ New;
+        _ -> Epochs ++ New
+    end.
+
+-doc """
 Apply an edit to a manifest.
 
 The edit type describes a few kinds of modifications to a manifest:
@@ -80,6 +151,9 @@ The edit type describes a few kinds of modifications to a manifest:
   modified, just the top-level metadata in the manifest.)
 * Truncation from fragments being deleted by retention from the beginning of
   the manifest's array.
+
+Appends carry the epoch history that includes the new fragment. Other edits
+keep the manifest's.
 """.
 -spec apply_edit(edit(), t()) -> t().
 apply_edit(
@@ -88,6 +162,7 @@ apply_edit(
         first_timestamp = FirstTs,
         first_last_timestamp = FirstLastTs,
         next_offset = EditNextOffset,
+        epochs = EditEpochs,
         size = Size,
         entries = EditEntries,
         pos = Pos,
@@ -95,6 +170,7 @@ apply_edit(
     },
     #manifest{
         next_offset = ManifestNextOffset,
+        epochs = ManifestEpochs,
         total_size = TotalSize0,
         entries = Entries0
     } = Manifest0
@@ -147,6 +223,11 @@ apply_edit(
             _ when is_integer(EditNextOffset) ->
                 EditNextOffset
         end,
+    Epochs =
+        case EditEpochs of
+            undefined -> ManifestEpochs;
+            _ when is_list(EditEpochs) -> EditEpochs
+        end,
     TotalSize = TotalSize0 + Size,
     %% total_size is non-negative and serialised as a u70. A duplicate or
     %% mis-applied retention edit (whose size delta is negative) would drive it
@@ -159,6 +240,7 @@ apply_edit(
         first_last_timestamp = FirstLastTs,
         next_offset = NextOffset,
         total_size = TotalSize,
+        epochs = Epochs,
         entries = Entries
     },
     %% Validate the post-state, not just the edit shape: a well-shaped but
@@ -199,7 +281,13 @@ manifest:
 - for a flat manifest (no group entries) only, `total_size` equals the sum of
   the entry sizes. The check is skipped when a group entry is present: a group
   entry carries size 0 while `total_size` still counts its underlying fragment
-  bytes, so verifying accounting would require fetching the group objects.
+  bytes, so verifying accounting would require fetching the group objects;
+- the epoch history is strictly increasing in both epoch and chunk ID and its
+  chunk IDs are below `next_offset`. When the manifest holds chunks, its last
+  chunk ID is at or above `first_offset` and the offset of the last entry,
+  which holds that chunk. An empty history is accepted. Retention does not
+  prune the history, so entries below `first_offset` describe chunks that
+  retention has removed.
 
 Durability-in-S3 and the temporal invariants (`next_offset`/`first_offset`
 monotonicity across steps) are not value-level and are not checked here. See
@@ -207,10 +295,32 @@ docs/invariants.md (Durability: Coverage, Accounting; Manifest structure:
 Ordering).
 """.
 -spec is_well_formed(t()) -> boolean().
-is_well_formed(#manifest{first_offset = F, next_offset = N, total_size = TS, entries = Entries}) ->
+is_well_formed(#manifest{
+    first_offset = F, next_offset = N, total_size = TS, epochs = Epochs, entries = Entries
+}) ->
     is_integer(F) andalso is_integer(N) andalso is_integer(TS) andalso
         F >= 0 andalso F =< N andalso TS >= 0 andalso
-        entries_well_formed(F, N, TS, Entries).
+        entries_well_formed(F, N, TS, Entries) andalso
+        epochs_well_formed(F, N, Epochs, Entries).
+
+epochs_well_formed(_F, _N, [], _Entries) ->
+    true;
+epochs_well_formed(_F, N, Epochs, <<>>) ->
+    %% The manifest holds no chunk: the history describes removed chunks.
+    {_, LastChId} = lists:last(Epochs),
+    epochs_ordered(Epochs) andalso LastChId < N;
+epochs_well_formed(F, N, Epochs, Entries) ->
+    {_, LastChId} = lists:last(Epochs),
+    <<_:(byte_size(Entries) - ?ENTRY_B)/binary, LastEntryOffset:64/unsigned, _/binary>> = Entries,
+    epochs_ordered(Epochs) andalso
+        LastChId >= F andalso
+        LastChId < N andalso
+        LastChId >= LastEntryOffset.
+
+epochs_ordered([{E1, ChId1} | [{E2, ChId2} | _] = Rest]) ->
+    E1 < E2 andalso ChId1 < ChId2 andalso epochs_ordered(Rest);
+epochs_ordered(_) ->
+    true.
 
 entries_well_formed(F, N, _TS, <<>>) ->
     %% No entries: coverage [f, n) is empty, so f must equal n.
@@ -266,11 +376,14 @@ assert_well_formed(#manifest{} = M) ->
             erlang:error({manifest_not_well_formed, wf_summary(M)})
     end.
 
-wf_summary(#manifest{first_offset = F, next_offset = N, total_size = TS, entries = Entries}) ->
+wf_summary(#manifest{
+    first_offset = F, next_offset = N, total_size = TS, epochs = Epochs, entries = Entries
+}) ->
     #{
         first_offset => F,
         next_offset => N,
         total_size => TS,
+        epochs => Epochs,
         num_entries => byte_size(Entries) div ?ENTRY_B
     }.
 

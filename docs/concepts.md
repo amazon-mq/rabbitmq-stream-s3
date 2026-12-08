@@ -289,16 +289,16 @@ The epoch in each chunk header makes this unambiguous. During truncation, the re
 
 #### Epoch history
 
-When a replica connects, it asks the writer for an overview of the log. The writer scans its index files to produce a list of `{epoch, first_offset}` pairs recording where each epoch began. The replica compares this against its own log to find the divergence point and truncates everything after it.
+When a replica connects, it asks the writer for an overview of the log. The writer scans its index files to produce a list of `{epoch, last_chunk_id}` pairs recording the last chunk of each epoch (`osiris_log:last_epoch_chunk_ids/2`). The replica compares this against its own log to find the last chunk they share and truncates everything after it.
 
 ```
   Writer B's log overview includes epoch offsets:
-    [{1, 0}, {2, 4}]
+    [{1, 3}, {2, 4}]
 
-  Meaning: epoch 1 started at offset 0, epoch 2 started at offset 4.
+  Meaning: epoch 1 ends with chunk 3, epoch 2 ends with chunk 4.
 ```
 
-Node A, rejoining with chunks 0-4 all in epoch 1, sees that epoch 2 starts at offset 4. It truncates chunk 4 (offset 4, epoch 1) because the current timeline has epoch 2 starting there.
+Node A, rejoining with chunks 0-4 all in epoch 1, tries the newest epoch first. Its chunk 4 is in epoch 1, not epoch 2, so it tries `{1, 3}`: its chunk 3 is in epoch 1, so chunk 3 is the last common chunk, and A truncates chunk 4.
 
 This scan is computed from the index files on demand, not maintained in memory. Each index record includes the epoch of its chunk, so the writer can reconstruct the epoch history by walking the index files and noting where the epoch changes.
 
@@ -308,7 +308,7 @@ If the remote replica reader uploaded chunk 4 before node A crashed, S3 would co
 
 This is why the remote replica reader only uploads committed data. Chunk 4 was never committed, so it was never uploaded. The remote tier stays consistent with the surviving timeline.
 
-If an epoch change happens after data was uploaded (the remote tier is ahead of the new local log), the remote replica reader detects this on startup and truncates the manifest. The local log is always authoritative.
+Uploading only committed data is not enough on its own. A hard crash can lose unsynced writes on a majority, and the new writer can then lack chunks that were committed and uploaded. The manifest therefore records the same kind of epoch history, and the remote replica reader compares it with the writer's log on startup by the same rules a replica uses. A divergent tail is cut, and a manifest that shares no chunk with the writer is discarded. The local log is always authoritative. See [manifest.md](./manifest.md#resolving-the-manifest).
 
 ### Retention
 

@@ -30,6 +30,7 @@ testable without mocks or timing.
     tick/2,
     await_offset/3,
     carry_waiters/2,
+    waiters/1,
     retention_started/1,
     retention_complete/2,
     retention_failed/2
@@ -458,6 +459,11 @@ await_offset(Offset, From, #state{last_persisted_manifest = Committed} = State) 
             {State#state{waiters = [{Offset, From} | State#state.waiters]}, []}
     end.
 
+-doc "The `await_offset` callers waiting on this core, oldest first.".
+-spec waiters(state()) -> [{osiris:offset(), gen_server:from()}].
+waiters(#state{waiters = Waiters}) ->
+    lists:reverse(Waiters).
+
 -doc """
 Carry `await_offset` waiters from a discarded core into a freshly built one.
 
@@ -659,7 +665,8 @@ apply_fragment(
         first_timestamp := FirstTs,
         last_timestamp := LastTs,
         next_offset := NextOffset,
-        size := Size
+        size := Size,
+        epochs := FragmentEpochs
     } = Meta,
     Entry = ?ENTRY(FirstOffset, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid),
     Edit = #edit{
@@ -667,6 +674,9 @@ apply_fragment(
         first_timestamp = Manifest0#manifest.first_timestamp,
         first_last_timestamp = Manifest0#manifest.first_last_timestamp,
         next_offset = NextOffset,
+        epochs = rabbitmq_stream_s3_manifest:append_epochs(
+            Manifest0#manifest.epochs, FragmentEpochs
+        ),
         size = Size,
         entries = Entry,
         pos = byte_size(Manifest0#manifest.entries),

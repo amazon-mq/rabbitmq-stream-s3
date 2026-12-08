@@ -85,7 +85,9 @@ manifest row.
     sync/4,
     sync/5,
     register_replica_context/5,
+    register_replica_context/6,
     is_context_registered/1,
+    context_epoch/2,
     is_awaiting_sync/1,
     evaluate_local_retention/1,
     forget/1
@@ -108,6 +110,10 @@ manifest row.
     dir :: file:filename_all(),
     shared :: atomics:atomics_ref(),
     counter :: counters:counters_ref(),
+    %% The member's epoch. Manifest-driven local retention trims only against a
+    %% manifest cached in this epoch. `undefined' when unknown, which never
+    %% trims.
+    epoch :: osiris:epoch() | undefined,
     %% Monitor ref for the osiris member that registered this context. When the
     %% member goes down the context is dropped; see handle_info/2.
     mref :: reference()
@@ -301,14 +307,32 @@ per-node replica state is reclaimed when a replica moves off the node or the
 stream is deleted. Re-registering for a stream replaces any previous monitor, so
 a member restart re-points the monitor at the new incarnation rather than letting
 its predecessor's DOWN evict the live context.
+
+The member's epoch is unknown, so manifest-driven local retention does not trim
+on this node. Members register with `register_replica_context/6`.
 """.
 -spec register_replica_context(
     stream_id(), pid(), file:filename_all(), atomics:atomics_ref(), counters:counters_ref()
 ) -> ok | {error, noproc | shutdown | timeout}.
 register_replica_context(StreamId, MemberPid, Dir, Shared, Counter) ->
+    register_replica_context(StreamId, MemberPid, Dir, Shared, Counter, undefined).
+
+-doc """
+`register_replica_context/5` with the member's epoch, which manifest-driven
+local retention compares with the epoch of the cached manifest.
+""".
+-spec register_replica_context(
+    stream_id(),
+    pid(),
+    file:filename_all(),
+    atomics:atomics_ref(),
+    counters:counters_ref(),
+    osiris:epoch() | undefined
+) -> ok | {error, noproc | shutdown | timeout}.
+register_replica_context(StreamId, MemberPid, Dir, Shared, Counter, Epoch) ->
     try
         gen_server:call(
-            ?MODULE, {register_replica_context, StreamId, MemberPid, Dir, Shared, Counter}
+            ?MODULE, {register_replica_context, StreamId, MemberPid, Dir, Shared, Counter, Epoch}
         )
     catch
         exit:{noproc, _} ->
@@ -317,6 +341,19 @@ register_replica_context(StreamId, MemberPid, Dir, Shared, Counter) ->
             {error, shutdown};
         exit:{timeout, _} ->
             {error, timeout}
+    end.
+
+-doc """
+The epoch of this node's member of the stream, if `Shared` is the `shared`
+atomics of the member whose context is registered. `undefined` once the member
+has been replaced.
+""".
+-spec context_epoch(stream_id(), atomics:atomics_ref()) -> osiris:epoch() | undefined.
+context_epoch(StreamId, Shared) ->
+    try
+        gen_server:call(?MODULE, {context_epoch, StreamId, Shared})
+    catch
+        exit:_ -> undefined
     end.
 
 -doc "Whether a replica context is registered for the stream on this node.".
@@ -452,7 +489,7 @@ handle_call({apply_edit, StreamId, Edit}, _From, State) ->
         end,
     {reply, Reply, State};
 handle_call(
-    {register_replica_context, StreamId, MemberPid, Dir, Shared, Counter},
+    {register_replica_context, StreamId, MemberPid, Dir, Shared, Counter, Epoch},
     _From,
     #state{contexts = Ctxs, monitors = Mons0, pending_resync = Pending0} = State
 ) ->
@@ -468,7 +505,7 @@ handle_call(
                 Mons0
         end,
     MRef = monitor(process, MemberPid),
-    Ctx = #replica_ctx{dir = Dir, shared = Shared, counter = Counter, mref = MRef},
+    Ctx = #replica_ctx{dir = Dir, shared = Shared, counter = Counter, epoch = Epoch, mref = MRef},
     %% Mark the row pending here rather than at each caller: every context
     %% registration (member init, or reconciliation re-registering after this
     %% process itself restarts and drops its contexts) is a point past which a
@@ -483,6 +520,13 @@ handle_call(
         monitors = Mons1#{MRef => StreamId},
         pending_resync = Pending1
     }};
+handle_call({context_epoch, StreamId, Shared}, _From, #state{contexts = Ctxs} = State) ->
+    Epoch =
+        case maps:get(StreamId, Ctxs, undefined) of
+            #replica_ctx{shared = Shared, epoch = E} -> E;
+            _ -> undefined
+        end,
+    {reply, Epoch, State};
 handle_call({is_context_registered, StreamId}, _From, #state{contexts = Ctxs} = State) ->
     {reply, maps:is_key(StreamId, Ctxs), State};
 handle_call(
@@ -862,7 +906,11 @@ run_local_retention(
     #manifest{first_offset = ManifestFirstOffset, first_timestamp = ManifestFirstTimestamp},
     #replica_ctx{dir = Dir, shared = Shared, counter = Cnt}
 ) ->
-    Spec = [{'fun', rabbitmq_stream_s3_hooks:local_retention_fun(StreamId)}],
+    %% The run is queued, and the member can be replaced, in a new epoch, before
+    %% it runs. The fun reads the epoch of the member registered then, and only
+    %% if it is the member this run was queued for.
+    Epoch = fun() -> context_epoch(StreamId, Shared) end,
+    Spec = [{'fun', rabbitmq_stream_s3_hooks:local_retention_fun(StreamId, Epoch)}],
     EvalFun = fun
         ({{FstOff, _}, FstTs, NumSegLeft}) when
             is_integer(FstOff), is_integer(FstTs)

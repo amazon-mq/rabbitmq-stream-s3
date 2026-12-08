@@ -135,6 +135,12 @@ synchronous feedback is generated.
     reader_ref :: reference(),
     %% Pending caller (at most one).
     from :: gen_server:from() | undefined,
+    %% The pending read's hint and position. A `chunk_boundary' read returns a
+    %% chunk header.
+    hint :: {hint(), byte_offset()} | undefined,
+    %% The epoch and ID of the last chunk whose header this reader served. A
+    %% refreshed manifest is only followed if this chunk is on its timeline.
+    last :: {osiris:epoch(), osiris:offset()} | undefined,
     %% Timer that fires deadline_expired if the pending read is not served in time.
     deadline_timer :: reference() | undefined,
     %% Token tagging the current deadline timer's message. cancel_timer cannot
@@ -199,6 +205,7 @@ synchronous feedback is generated.
     read/5,
     read_iodata/4,
     read_iodata/5,
+    set_last/2,
     init_counters/0,
     prefetch_sizing/0
 ]).
@@ -242,6 +249,11 @@ start(Config) ->
 %% while the consumer it belongs to is still running.
 stop(Pid) ->
     gen_server:cast(Pid, stop).
+
+%% The last chunk the consumer read through an earlier remote reader, which
+%% this one checks refreshed manifests against until it serves a header itself.
+set_last(Pid, Last) ->
+    gen_server:cast(Pid, {set_last, Last}).
 
 %% The deadline a pending read is given before it is answered `{error, timeout}`.
 %% Fixed, it silently caps how large a chunk the remote tier can serve: a read
@@ -383,6 +395,7 @@ handle_call(
     State1 = State0#state{
         core = Core1,
         from = From,
+        hint = {Hint, Offset},
         deadline_timer = Timer,
         deadline_token = Token
     },
@@ -393,6 +406,8 @@ handle_call(Request, From, State) ->
 
 handle_cast(stop, State) ->
     {stop, normal, State};
+handle_cast({set_last, Last}, #state{last = undefined} = State) ->
+    {noreply, State#state{last = Last}};
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
@@ -633,7 +648,13 @@ execute_effect(
     cancel_deadline_timer(Timer),
     gen_server:reply(From, Result),
     {
-        State#state{from = undefined, deadline_timer = undefined, deadline_token = undefined},
+        State#state{
+            from = undefined,
+            hint = undefined,
+            last = served_chunk(Result, State),
+            deadline_timer = undefined,
+            deadline_token = undefined
+        },
         PoolBusy
     };
 execute_effect({reply, _Result}, PoolBusy, State) ->
@@ -710,16 +731,34 @@ execute_effect({cancel_timers, all}, PoolBusy, #state{retry_timers = Timers} = S
 execute_effect(
     {refresh_iterator, NotFoundOffset},
     PoolBusy,
-    #state{stream = StreamId, core = Core0} = State0
+    #state{stream = StreamId, core = Core0, last = Last} = State0
 ) ->
     %% Cancel in-flight requests. The core will reinitialize at a new fragment.
     State1 = cancel_all_requests(State0),
     %% Synchronous local lookup. Rebuild iterator past the 404'd offset.
-    Result = refresh_iterator(StreamId, NotFoundOffset),
-    {Core1, Effects} = rabbitmq_stream_s3_remote_reader_core:step(
-        Core0, {iterator_refreshed, Result}
-    ),
-    execute_effects(Effects, PoolBusy, State1#state{core = Core1});
+    case refresh_iterator(StreamId, NotFoundOffset, Last) of
+        {timeline_changed, Epochs} ->
+            %% The manifest no longer holds the chunks this reader delivered:
+            %% a new leader cut or discarded them. Continuing would deliver
+            %% chunks of another timeline after them.
+            ?LOG_WARNING(
+                "remote_reader for stream ~ts stopping: the last chunk it delivered ~w "
+                "is not on the timeline of the refreshed manifest (epochs ~w)",
+                [StreamId, Last, Epochs]
+            ),
+            {State2, _} = execute_effect(
+                {cancel_timers, all}, PoolBusy, State1
+            ),
+            {State3, _} = execute_effect(
+                {reply, {error, {timeline_changed, StreamId, Last}}}, PoolBusy, State2
+            ),
+            {State3#state{stopping = true}, PoolBusy};
+        Result ->
+            {Core1, Effects} = rabbitmq_stream_s3_remote_reader_core:step(
+                Core0, {iterator_refreshed, Result}
+            ),
+            execute_effects(Effects, PoolBusy, State1#state{core = Core1})
+    end;
 execute_effect({fatal_error, Reason}, PoolBusy, #state{stream = StreamId} = State) ->
     counters:add(counter(), ?C_FATAL_ERRORS, 1),
     ?LOG_WARNING(
@@ -771,9 +810,26 @@ report_request_error(Id, FragOffset, Reason, Saturation, #state{core = Core0} = 
     ),
     execute_effects(Effects, Saturation, State#state{core = Core}).
 
+%% The epoch and ID of the chunk whose header a `chunk_boundary' read returned,
+%% or the last one if the read returned something else.
+served_chunk({ok, Data}, #state{hint = {chunk_boundary, Position}, last = Last}) ->
+    case iolist_size(Data) >= ?CHUNK_HEADER_B of
+        true ->
+            <<Header:?CHUNK_HEADER_B/binary, _/binary>> = iolist_to_binary(Data),
+            case osiris_log:parse_header(Header, Position) of
+                {ok, #{epoch := Epoch, chunk_id := ChunkId}} -> {Epoch, ChunkId};
+                _ -> Last
+            end;
+        false ->
+            Last
+    end;
+served_chunk(_Result, #state{last = Last}) ->
+    Last.
+
 %% Rebuild the fragment iterator from the manifest cache, advancing past
-%% the given offset (the fragment known to be 404).
-refresh_iterator(StreamId, NotFoundOffset) ->
+%% the given offset (the fragment known to be 404). The refreshed manifest is
+%% only followed if the last chunk this reader served is on its timeline.
+refresh_iterator(StreamId, NotFoundOffset, Last) ->
     %% A resolved row is never downgraded, so an unresolved (pending, or
     %% missing entirely) row mid-read means the row was released: the member
     %% is going down and this reader is about to die with it. end_of_manifest
@@ -787,7 +843,15 @@ refresh_iterator(StreamId, NotFoundOffset) ->
         end_of_manifest
     end,
     rabbitmq_stream_s3_manifest_replica:with_manifest(StreamId, #{
-        resolved => fun(Manifest) -> refresh_iterator1(StreamId, NotFoundOffset, Manifest) end,
+        resolved => fun
+            (#manifest{epochs = Epochs} = Manifest) when Last =/= undefined ->
+                case rabbitmq_stream_s3_timeline:on_timeline(Last, Epochs) of
+                    true -> refresh_iterator1(StreamId, NotFoundOffset, Manifest);
+                    false -> {timeline_changed, Epochs}
+                end;
+            (Manifest) ->
+                refresh_iterator1(StreamId, NotFoundOffset, Manifest)
+        end,
         pending => Released
     }).
 

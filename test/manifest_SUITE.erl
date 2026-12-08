@@ -30,7 +30,17 @@ all() ->
         apply_edit_rejects_unaligned_pos,
         apply_edit_rejects_out_of_bounds_replace,
         apply_edit_rejects_nonzero_pos_truncate,
-        apply_edit_rejects_negative_total_size
+        apply_edit_rejects_negative_total_size,
+        root_round_trips_epochs,
+        root_round_trips_empty,
+        root_rejects_other_versions,
+        append_epochs_continues_and_extends,
+        append_epochs_rejects_regressions,
+        apply_edit_sets_epochs_on_append,
+        apply_edit_keeps_epochs_without_append,
+        apply_edit_keeps_epochs_through_retention,
+        apply_edit_keeps_epochs_when_emptied,
+        well_formed_checks_epochs
     ].
 
 init_per_suite(Config) -> Config.
@@ -260,6 +270,156 @@ apply_edit_rejects_negative_total_size(_Config) ->
         len = ?ENTRY_B
     },
     ?assertError(_, rabbitmq_stream_s3_manifest:apply_edit(Edit, M0)).
+
+root_round_trips_epochs(_Config) ->
+    M = (mk_manifest([0, 1, 2], 300))#manifest{epochs = [{1, 0}, {4, 1}, {9, 2}]},
+    Bin = rabbitmq_stream_s3_manifest:serialize_root(M),
+    ?assertEqual(M, rabbitmq_stream_s3_manifest:parse_root(Bin)).
+
+root_round_trips_empty(_Config) ->
+    M = #manifest{first_offset = 7, next_offset = 7},
+    Bin = rabbitmq_stream_s3_manifest:serialize_root(M),
+    ?assertEqual(M, rabbitmq_stream_s3_manifest:parse_root(Bin)).
+
+%% Roots of other versions are rejected, including version 1 roots, which have
+%% no epoch history.
+root_rejects_other_versions(_Config) ->
+    V1 =
+        <<?MANIFEST_ROOT_MAGIC, 1:32/unsigned, 0:64, 100:64, 0:64/signed, 1:64/signed, 0:2/unsigned,
+            100:70/unsigned, (frag_entry(0))/binary>>,
+    ?assertError(
+        {unsupported_manifest_root_version, 1}, rabbitmq_stream_s3_manifest:parse_root(V1)
+    ),
+    <<Magic:4/binary, _:32, Rest/binary>> = V1,
+    ?assertError(
+        {unsupported_manifest_root_version, 3},
+        rabbitmq_stream_s3_manifest:parse_root(<<Magic/binary, 3:32, Rest/binary>>)
+    ).
+
+append_epochs_continues_and_extends(_Config) ->
+    ?assertEqual([{1, 5}], rabbitmq_stream_s3_manifest:append_epochs([], [{1, 5}])),
+    ?assertEqual([{1, 5}], rabbitmq_stream_s3_manifest:append_epochs([{1, 5}], [])),
+    %% The fragment continues the last epoch, so its last chunk ID advances.
+    ?assertEqual(
+        [{1, 5}, {2, 20}],
+        rabbitmq_stream_s3_manifest:append_epochs([{1, 5}, {2, 10}], [{2, 20}])
+    ),
+    %% The fragment continues the last epoch and starts new ones.
+    ?assertEqual(
+        [{1, 5}, {2, 15}, {3, 20}, {5, 30}],
+        rabbitmq_stream_s3_manifest:append_epochs([{1, 5}, {2, 10}], [{2, 15}, {3, 20}, {5, 30}])
+    ),
+    ?assertEqual(
+        [{1, 5}, {3, 20}],
+        rabbitmq_stream_s3_manifest:append_epochs([{1, 5}], [{3, 20}])
+    ).
+
+append_epochs_rejects_regressions(_Config) ->
+    %% An epoch below the last one.
+    ?assertError(_, rabbitmq_stream_s3_manifest:append_epochs([{3, 5}], [{2, 10}])),
+    %% A chunk ID at or below the last one.
+    ?assertError(_, rabbitmq_stream_s3_manifest:append_epochs([{3, 5}], [{3, 5}])),
+    ?assertError(_, rabbitmq_stream_s3_manifest:append_epochs([{3, 5}], [{4, 4}])).
+
+apply_edit_sets_epochs_on_append(_Config) ->
+    M0 = (mk_manifest([0], 100))#manifest{epochs = [{1, 0}]},
+    Edit = (append_edit(1, 100, ?ENTRY_B))#edit{epochs = [{1, 0}, {2, 1}]},
+    M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
+    ?assertEqual([{1, 0}, {2, 1}], M1#manifest.epochs).
+
+%% Rebalance and retention edits carry no epoch history, and must not drop the
+%% manifest's.
+apply_edit_keeps_epochs_without_append(_Config) ->
+    M0 = (mk_manifest([0, 1], 200))#manifest{epochs = [{1, 0}, {2, 1}]},
+    Rebalance = #edit{
+        first_offset = 0,
+        first_timestamp = 0,
+        first_last_timestamp = 1,
+        next_offset = undefined,
+        size = 0,
+        entries = ?ENTRY(0, 0, 11, ?MANIFEST_KIND_GROUP, 0, 99),
+        pos = 0,
+        len = 2 * ?ENTRY_B
+    },
+    M1 = rabbitmq_stream_s3_manifest:apply_edit(Rebalance, M0),
+    ?assertEqual([{1, 0}, {2, 1}], M1#manifest.epochs).
+
+%% Retention keeps the whole history, so a reader that read the removed chunks
+%% can still check its position against it.
+apply_edit_keeps_epochs_through_retention(_Config) ->
+    Offsets = [0, 100, 200, 300],
+    M0 = (mk_manifest(Offsets, 400))#manifest{
+        next_offset = 400, epochs = [{1, 50}, {2, 150}, {3, 250}, {4, 399}]
+    },
+    %% Remove the first two fragments: first_offset becomes 200, which epoch 3
+    %% covers.
+    Edit = #edit{
+        first_offset = 200,
+        first_timestamp = 2000,
+        first_last_timestamp = 2001,
+        next_offset = undefined,
+        size = -200,
+        entries = <<>>,
+        pos = 0,
+        len = 2 * ?ENTRY_B
+    },
+    M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
+    ?assertEqual([{1, 50}, {2, 150}, {3, 250}, {4, 399}], M1#manifest.epochs).
+
+apply_edit_keeps_epochs_when_emptied(_Config) ->
+    M0 = (mk_manifest([0, 1], 200))#manifest{epochs = [{1, 0}, {2, 1}]},
+    Edit = #edit{
+        first_offset = 2,
+        first_timestamp = -1,
+        first_last_timestamp = -1,
+        next_offset = undefined,
+        size = -200,
+        entries = <<>>,
+        pos = 0,
+        len = 2 * ?ENTRY_B
+    },
+    M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
+    ?assertEqual(<<>>, M1#manifest.entries),
+    ?assertEqual([{1, 0}, {2, 1}], M1#manifest.epochs).
+
+well_formed_checks_epochs(_Config) ->
+    M = (mk_manifest([0, 100], 200))#manifest{next_offset = 200},
+    WF = fun(Epochs) -> rabbitmq_stream_s3_manifest:is_well_formed(M#manifest{epochs = Epochs}) end,
+    ?assert(WF([])),
+    ?assert(WF([{1, 50}, {2, 199}])),
+    %% The last chunk is in the last fragment.
+    ?assert(WF([{1, 100}])),
+    ?assertNot(WF([{1, 99}])),
+    %% Epochs and chunk IDs strictly increase.
+    ?assertNot(WF([{2, 50}, {1, 199}])),
+    ?assertNot(WF([{1, 50}, {1, 199}])),
+    ?assertNot(WF([{1, 150}, {2, 150}])),
+    %% Chunk IDs are below next_offset.
+    ?assertNot(WF([{1, 200}])),
+    %% Entries below first_offset describe chunks that retention removed.
+    ?assert(
+        rabbitmq_stream_s3_manifest:is_well_formed(
+            (mk_manifest([100], 100))#manifest{next_offset = 200, epochs = [{1, 50}, {2, 150}]}
+        )
+    ),
+    %% The last chunk of a manifest that holds chunks is at or above
+    %% first_offset.
+    ?assertNot(
+        rabbitmq_stream_s3_manifest:is_well_formed(
+            (mk_manifest([100], 100))#manifest{next_offset = 200, epochs = [{1, 50}]}
+        )
+    ),
+    %% An empty manifest may keep the history of the chunks it held.
+    ?assert(
+        rabbitmq_stream_s3_manifest:is_well_formed(
+            #manifest{first_offset = 5, next_offset = 5, epochs = [{1, 4}]}
+        )
+    ),
+    ?assertNot(
+        rabbitmq_stream_s3_manifest:is_well_formed(
+            #manifest{first_offset = 5, next_offset = 5, epochs = [{1, 5}]}
+        )
+    ).
 
 %% ------------------------------------------------------------------
 %% Helpers

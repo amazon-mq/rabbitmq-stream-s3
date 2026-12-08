@@ -24,6 +24,7 @@ size threshold. Does not perform I/O.
 
 -type chunk() :: #{
     chunk_id := osiris:offset(),
+    epoch := osiris:epoch(),
     timestamp := osiris:timestamp(),
     num_records := non_neg_integer(),
     data_size := non_neg_integer(),
@@ -61,6 +62,8 @@ size threshold. Does not perform I/O.
     spans = [] :: [#span{}],
     %% Accumulated in reverse order for efficient prepend.
     chunks = [] :: [#chunk_meta{}],
+    %% The last chunk ID in each epoch, newest epoch first.
+    epochs = [] :: rabbitmq_stream_s3_manifest:epochs(),
     cut = false :: boolean()
 }).
 
@@ -73,6 +76,8 @@ size threshold. Does not perform I/O.
     next_offset := osiris:offset(),
     size := non_neg_integer(),
     num_chunks := non_neg_integer(),
+    %% The last chunk ID in each epoch of the fragment's chunks, oldest first.
+    epochs := rabbitmq_stream_s3_manifest:epochs(),
     spans := [
         {
             SegmentOffset :: osiris:offset(),
@@ -98,6 +103,7 @@ the fragment is cut. The chunk is still included in the cut fragment.
 add_chunk(Chunk, #state{cut = false} = State0) ->
     #{
         chunk_id := ChunkId,
+        epoch := Epoch,
         timestamp := Ts,
         num_records := NumRecords,
         data_size := DataSize,
@@ -130,6 +136,11 @@ add_chunk(Chunk, #state{cut = false} = State0) ->
         }
         | State1#state.chunks
     ],
+    Epochs =
+        case State1#state.epochs of
+            [{Epoch, _} | Rest] -> [{Epoch, ChunkId} | Rest];
+            Rest -> [{Epoch, ChunkId} | Rest]
+        end,
     State2 = State1#state{
         last_timestamp = Ts,
         next_offset = ChunkId + NumRecords,
@@ -137,7 +148,8 @@ add_chunk(Chunk, #state{cut = false} = State0) ->
         size = Size,
         num_chunks = NumChunks,
         spans = Spans,
-        chunks = Chunks
+        chunks = Chunks,
+        epochs = Epochs
     },
     case PayloadSize >= State2#state.target_size of
         true -> State2#state{cut = true};
@@ -179,7 +191,8 @@ metadata(#state{
     next_offset = NextOffset,
     size = Size,
     num_chunks = NumChunks,
-    spans = Spans
+    spans = Spans,
+    epochs = Epochs
 }) ->
     #{
         first_offset => FirstOffset,
@@ -188,6 +201,7 @@ metadata(#state{
         next_offset => NextOffset,
         size => Size,
         num_chunks => NumChunks,
+        epochs => lists:reverse(Epochs),
         spans => [
             {O, S, E}
          || #span{segment_offset = O, start_pos = S, end_pos = E} <-

@@ -130,14 +130,14 @@ If the Khepri write fails with a conflict (another writer won), the core returns
 On startup, the remote replica reader:
 
 1. Resolves the manifest. Checks the local manifest cache first, then Khepri for the root UID, then downloads the root from S3.
-2. Compares the manifest's `next_offset` against the local log.
+2. Reconciles the manifest with the local log's range and epoch history, and commits the result in its own epoch.
 3. Opens a data reader at `next_offset` and begins draining.
 
 If S3 is unreachable, resolution retries with backoff. The writer is unaffected.
 
-### S3-ahead detection
+### Timeline divergence
 
-If the manifest's `next_offset` is ahead of the local log's first offset in the current epoch, the remote tier contains data from a previous timeline. The replica reader discards the remote manifest, deletes the stale fragment objects in the background, and restarts from the local log's first offset.
+If the manifest holds chunks that are not on the local log's timeline, the replica reader cuts the manifest after the last common chunk, or discards it when there is none, and deletes the objects it no longer references after the commit. See [manifest.md](./manifest.md#resolving-the-manifest).
 
 ### Local-ahead detection
 
@@ -147,7 +147,7 @@ If the local log's first offset is ahead of the manifest's `next_offset` (local 
 
 ### Local retention
 
-After each persist, the `{evaluate_retention, ...}` effect triggers local retention evaluation. The `{'fun', ...}` retention spec checks the manifest cache's `next_offset` and deletes local segments whose data has been fully uploaded.
+After each persist, the `{evaluate_retention, ...}` effect triggers local retention evaluation. The `{'fun', ...}` retention spec checks the manifest cache's `next_offset` and deletes local segments whose data has been fully uploaded, keeping the one that holds the manifest's last chunk. It trims only against a manifest cached in the member's own epoch (see [architecture.md](./architecture.md#the-local-retention-function)).
 
 ### Remote retention
 

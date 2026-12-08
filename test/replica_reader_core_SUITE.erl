@@ -12,6 +12,7 @@
 all() ->
     [
         init_returns_empty_effects,
+        appends_build_epoch_history,
         fragment_cut_emits_submit_transfer,
         first_fragment_starts_persist_timer,
         second_fragment_no_timer,
@@ -587,6 +588,31 @@ timer_restarts_after_persist_and_new_cut(_Config) ->
     ),
     Timers = [E || {start_persist_timer, _} = E <- Effects2],
     ?assertMatch([{start_persist_timer, _}], Timers).
+
+%% Each append extends the manifest's epoch history with the epochs of the
+%% fragment's chunks, the persisted manifest carries it, and the broadcast edits
+%% reproduce it on a replica.
+appends_build_epoch_history(_Config) ->
+    {S0, _} = init_core(#{persist_threshold => 3}),
+    Metas = [
+        (meta(0, 100))#{epochs => [{1, 99}]},
+        (meta(100, 200))#{epochs => [{1, 150}, {2, 199}]},
+        (meta(200, 300))#{epochs => [{4, 299}]}
+    ],
+    {S1, Effects} = lists:foldl(
+        fun(Meta, {S, _}) ->
+            {SCut, Ref, _} = rabbitmq_stream_s3_replica_reader_core:fragment_cut(Meta, S),
+            rabbitmq_stream_s3_replica_reader_core:transfer_complete(Ref, 1, SCut)
+        end,
+        {S0, []},
+        Metas
+    ),
+    Expected = [{1, 150}, {2, 199}, {4, 299}],
+    ?assertEqual(Expected, (rabbitmq_stream_s3_replica_reader_core:manifest(S1))#manifest.epochs),
+    [{start_persist, Persisted, _, _, _, Edits}] =
+        [E || {start_persist, _, _, _, _, _} = E <- Effects],
+    ?assertEqual(Expected, Persisted#manifest.epochs),
+    assert_edits_reproduce_manifest(#manifest{}, Persisted, Edits).
 
 persist_broadcast_only_includes_persisted_edits(_Config) ->
     %% Fragments applied during a commit should not appear in the broadcast
@@ -1794,6 +1820,7 @@ meta(FirstOffset, NextOffset) ->
         next_offset => NextOffset,
         size => 64_000_000,
         num_chunks => 100,
+        epochs => [{1, NextOffset - 1}],
         spans => [{0, 8, 64_000_008}]
     }.
 
@@ -1839,4 +1866,5 @@ assert_edits_reproduce_manifest(From, To, Edits) ->
     ?assertEqual(To#manifest.first_offset, Result#manifest.first_offset),
     ?assertEqual(To#manifest.next_offset, Result#manifest.next_offset),
     ?assertEqual(To#manifest.first_timestamp, Result#manifest.first_timestamp),
-    ?assertEqual(To#manifest.total_size, Result#manifest.total_size).
+    ?assertEqual(To#manifest.total_size, Result#manifest.total_size),
+    ?assertEqual(To#manifest.epochs, Result#manifest.epochs).

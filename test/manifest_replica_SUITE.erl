@@ -35,6 +35,7 @@ all() ->
         apply_edits_without_context_dropped,
         register_after_dropped_edits_requests_resync,
         register_replica_context_marks_pending,
+        context_epoch_is_the_registered_members,
         mark_pending_does_not_downgrade_resolved
     ].
 
@@ -150,6 +151,27 @@ register_replica_context_marks_pending(_Config) ->
     ?assertEqual(undefined, Replica:get_manifest(Stream)),
     ok = Replica:register_replica_context(Stream, Member, <<"/tmp/s">>, Shared, Counter),
     ?assertEqual(pending, Replica:get_manifest(Stream)).
+
+%% A retention run queued for one member must not use the epoch of the member
+%% that replaced it.
+context_epoch_is_the_registered_members(_Config) ->
+    Replica = rabbitmq_stream_s3_manifest_replica,
+    Stream = <<"context-epoch-stream">>,
+    Counter = counters:new(5, []),
+    Member = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Old = atomics:new(1, []),
+    New = atomics:new(1, []),
+    ok = Replica:register_replica_context(Stream, Member, <<"/tmp/s">>, Old, Counter, 1),
+    ?assertEqual(1, Replica:context_epoch(Stream, Old)),
+    ok = Replica:register_replica_context(Stream, Member, <<"/tmp/s">>, New, Counter, 2),
+    ?assertEqual(2, Replica:context_epoch(Stream, New)),
+    ?assertEqual(undefined, Replica:context_epoch(Stream, Old)),
+    ?assertEqual(undefined, Replica:context_epoch(<<"other">>, New)),
+    Member ! stop.
 
 %% The pending marker is insert-if-absent: it must never downgrade a row that
 %% has already resolved, whether the caller racing behind the resolution is a

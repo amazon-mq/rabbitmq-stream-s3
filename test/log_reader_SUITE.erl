@@ -64,6 +64,9 @@ groups() ->
             read_across_fragment_boundaries,
             read_from_remote_offset,
             read_repositions_on_fragment_not_found,
+            read_stops_when_the_manifest_changes_timeline,
+            restarted_reader_keeps_the_timeline_check,
+            read_continues_after_retention_once_it_has_delivered,
             local_to_remote_transition,
             read_through_group,
             read_detects_crc_corruption,
@@ -463,6 +466,103 @@ read_repositions_on_fragment_not_found(Config) ->
     %% fragments at offsets 0 and 5. It gets 404s, refreshes its iterator,
     %% and advances to the surviving fragment at offset 10.
     Records = read_all(Reader0, 10),
+    assert_sequential(Records, 10, NextOffset - 1).
+
+%% A consumer reads the remote tier while the cached manifest is replaced by
+%% one on another timeline, as a new leader's reconciliation does. At the end
+%% of its iterator the reader refreshes from the cache, finds that the chunks
+%% it delivered are not on the new manifest's timeline, and the consumer is
+%% closed rather than continuing on the new timeline.
+read_stops_when_the_manifest_changes_timeline(Config) ->
+    StreamId = ?config(stream_id, Config),
+    #{next_offset := NextOffset} = seed_log(Config, [
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]}
+    ]),
+    Writer = start_writer(Config, #{}, #{fragment_target_size => 500}),
+    flush_writer(Writer),
+    await_offset(Config, NextOffset),
+    ReaderCfg = reader_config(Writer, Config),
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
+    {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
+    ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader0)),
+
+    %% A record past the manifest that is not uploaded (it is below the fragment
+    %% target), so the reader refreshes at the end of its iterator instead of
+    %% reaching the end of the stream.
+    osiris_writer:write(Writer, <<"past the manifest">>),
+    flush_writer(Writer),
+    ?awaitMatch(L when L >= NextOffset, osiris_log_shared:committed_chunk_id(Shared), 1000),
+
+    {Manifest, Epoch} = rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+    [{1, LastChunkId}] = Manifest#manifest.epochs,
+    Other = Manifest#manifest{epochs = [{2, LastChunkId}]},
+    ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Other, Epoch),
+
+    ?assertExit({remote_tier_timeline_changed, StreamId, {1, LastChunkId}}, read_all(Reader0)).
+
+%% A remote reader that dies is replaced by one opened on the current manifest.
+%% The consumer's last chunk is checked against that manifest too, so the
+%% replacement cannot continue on another timeline.
+restarted_reader_keeps_the_timeline_check(Config) ->
+    StreamId = ?config(stream_id, Config),
+    #{next_offset := NextOffset} = seed_log(Config, [
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]}
+    ]),
+    Writer = start_writer(Config, #{}, #{fragment_target_size => 500}),
+    flush_writer(Writer),
+    await_offset(Config, NextOffset),
+    ReaderCfg = reader_config(Writer, Config),
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
+    {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
+    {ok, #{chunk_id := 0}, _Iter, Reader1} =
+        rabbitmq_stream_s3_log_reader:chunk_iterator(Reader0, 1, undefined),
+
+    {Manifest, Epoch} = rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+    [{1, LastChunkId}] = Manifest#manifest.epochs,
+    Other = Manifest#manifest{epochs = [{2, LastChunkId}]},
+    ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Other, Epoch),
+    Pid = rabbitmq_stream_s3_log_reader:remote_pid(Reader1),
+    MRef = monitor(process, Pid),
+    exit(Pid, kill),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> ok
+    end,
+
+    ?assertExit(
+        {remote_tier_timeline_changed, StreamId, {1, 0}},
+        rabbitmq_stream_s3_log_reader:chunk_iterator(Reader1, 1, undefined)
+    ).
+
+%% Retention, unlike a timeline change, lets a consumer that has already
+%% delivered chunks continue: the refreshed manifest's epoch history no longer
+%% covers the chunk it delivered, but its first epoch has no lower bound.
+read_continues_after_retention_once_it_has_delivered(Config) ->
+    #{next_offset := NextOffset} = seed_log(Config, [
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]}
+    ]),
+    Writer = start_writer(Config, #{}, #{fragment_target_size => 500}),
+    flush_writer(Writer),
+    await_offset(Config, NextOffset),
+    ReaderCfg = reader_config(Writer, Config),
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
+    {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
+    {ok, _Header, Iter, Reader1} =
+        rabbitmq_stream_s3_log_reader:chunk_iterator(Reader0, 1, undefined),
+    ?assertEqual(5, length(drain_iter(Iter, 0, []))),
+
+    osiris:update_retention(Writer, [{max_bytes, 700}]),
+    ?awaitMatch([10], list_fragment_offsets(Config), 5000),
+
+    Records = read_all(Reader1, 10),
     assert_sequential(Records, 10, NextOffset - 1).
 
 local_to_remote_transition(Config) ->
