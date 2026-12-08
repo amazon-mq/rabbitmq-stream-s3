@@ -162,7 +162,7 @@ that immediately re-dispatch through their own total interface.
 """.
 -spec get_manifest(stream_id()) -> #manifest{} | pending | undefined.
 get_manifest(StreamId) ->
-    case ets:lookup(?TABLE, StreamId) of
+    case lookup(StreamId) of
         [{_, Manifest, _Epoch}] -> Manifest;
         [] -> undefined
     end.
@@ -201,7 +201,7 @@ closed on it exactly as it does on a missing row.
 -spec get_manifest_and_epoch(stream_id()) ->
     {#manifest{}, non_neg_integer() | undefined} | undefined.
 get_manifest_and_epoch(StreamId) ->
-    case ets:lookup(?TABLE, StreamId) of
+    case lookup(StreamId) of
         [{_, #manifest{} = Manifest, Epoch}] -> {Manifest, Epoch};
         [{_, pending, _}] -> undefined;
         [] -> undefined
@@ -215,11 +215,20 @@ doing nothing destructive.
 """.
 -spec get_range(stream_id()) -> rabbitmq_stream_s3:range().
 get_range(StreamId) ->
-    case ets:lookup(?TABLE, StreamId) of
+    case lookup(StreamId) of
         [{_, #manifest{entries = <<>>}, _}] -> empty;
         [{_, #manifest{first_offset = First, next_offset = Next}, _}] -> {First, Next};
         [{_, pending, _}] -> empty;
         [] -> empty
+    end.
+
+%% The table goes with the plugin's supervision tree, while readers can outlive
+%% it. A missing table is a missing row, so they fail closed.
+lookup(StreamId) ->
+    try
+        ets:lookup(?TABLE, StreamId)
+    catch
+        error:badarg -> []
     end.
 
 -doc """
@@ -985,6 +994,20 @@ is_stale_sync_test() ->
     %% higher sequence than the new writer has reached.
     ?assert(is_stale_sync(5, 10, {1, 6, Node})),
     ok.
+
+%% The table goes with the singleton, while readers can outlive it. A missing
+%% table reads as a missing row, so the read path fails closed and local
+%% retention deletes nothing on the manifest.
+missing_table_reads_as_missing_row_test() ->
+    ?assertEqual(undefined, ets:whereis(?TABLE)),
+    S = <<"no_table_stream">>,
+    ?assertEqual(undefined, get_manifest(S)),
+    ?assertEqual(undefined, get_manifest_and_epoch(S)),
+    ?assertEqual(empty, get_range(S)),
+    ?assertEqual(
+        pending,
+        with_manifest(S, #{resolved => fun(_) -> resolved end, pending => fun() -> pending end})
+    ).
 
 %% is_awaiting_sync/1 must report the wedged shape (a registered context whose
 %% cache row is still pending) and must NOT false-positive on a row resolved via

@@ -1556,6 +1556,24 @@ resolve_missing_row_fails_closed_test_() ->
             ]
         end}.
 
+%% When the plugin's supervision tree is gone, so is the manifest cache table,
+%% but the plugin's reader stays installed. Reads the local log serves still
+%% work, and reads below the local floor fail closed, as for a missing row.
+resolve_without_cache_table_test() ->
+    ?assertEqual(undefined, ets:whereis(rabbitmq_stream_s3_manifest_cache)),
+    StreamId = <<"no-table-stream">>,
+    Shared = osiris_log_shared:new(),
+    ok = osiris_log_shared:set_first_chunk_id(Shared, 100),
+    Config = #{name => StreamId, shared => Shared},
+    Err = {error, {manifest_not_resolved, StreamId}},
+    ?assertEqual({local, next}, resolve_remote_location(next, Config)),
+    ?assertEqual({local, last}, resolve_remote_location(last, Config)),
+    ?assertEqual({local, 100}, resolve_remote_location(100, Config)),
+    ?assertEqual({local, 150}, resolve_remote_location(150, Config)),
+    ?assertEqual(Err, resolve_remote_location(5, Config)),
+    ?assertEqual(Err, resolve_remote_location(first, Config)),
+    ?assertEqual(Err, resolve_remote_location({timestamp, 123}, Config)).
+
 %% A pending cache row means the plugin is attached but the manifest is not yet
 %% resolved: the remote tier's extent is unknown, so any spec that may live in
 %% it must fail closed (a retryable error) rather than fall back to the local
