@@ -126,6 +126,7 @@ tier.
 
 -ifdef(TEST).
 -export([
+    maybe_become_remote/2,
     find_fragment/3,
     find_index_position/2,
     resolve_remote_location/2,
@@ -578,6 +579,8 @@ send_file0(Socket, #?MODULE{mode = Local0} = State0, Callback, DeferredClose) ->
             case maybe_become_remote(Offset, State0#?MODULE{mode = Local1}) of
                 {ok, State, LocalToClose} ->
                     send_file(Socket, State, Callback, LocalToClose);
+                {error, _} = Err ->
+                    Err;
                 false ->
                     case osiris_log:open_next_segment(Local1) of
                         {ok, Local} ->
@@ -708,6 +711,8 @@ chunk_iterator0(#?MODULE{mode = Local0} = State0, Credit, PrevIter, DeferredClos
             case maybe_become_remote(Offset, State0#?MODULE{mode = Local1}) of
                 {ok, State, LocalToClose} ->
                     chunk_iterator(State, Credit, undefined, LocalToClose);
+                {error, _} = Err ->
+                    Err;
                 false ->
                     case osiris_log:open_next_segment(Local1) of
                         {ok, Local} ->
@@ -1080,19 +1085,43 @@ init_remote_reader(
             Err
     end.
 
-maybe_become_remote(Offset, #?MODULE{config = Config, mode = Local}) ->
+%% Returns `false' only when the remote tier cannot serve the offset, so the
+%% local log's next segment is the next data. When the remote tier's answer is
+%% unknown, the read fails closed: moving to the next local segment would skip
+%% the range the remote tier holds. The caller keeps its state and retries.
+maybe_become_remote(Offset, #?MODULE{config = #{name := StreamId} = Config, mode = Local}) ->
     case resolve_remote_location(Offset, Config) of
         {ok, Location} ->
             case init_remote_reader(Location, Config) of
                 {ok, RemoteState} ->
                     counters:add(counter(), ?C_LOCAL_CLOSE, 1),
                     {ok, RemoteState, Local};
-                {error, _} ->
-                    false
+                {error, Reason} ->
+                    handoff_failed(StreamId, Offset, Reason)
             end;
-        _ ->
-            false
+        {local, _} ->
+            false;
+        {error, {manifest_not_resolved, _}} ->
+            counters:add(counter(), ?C_RESOLVE_FAILED_CLOSED, 1),
+            ?LOG_INFO(
+                "Failing the read at offset ~b of stream '~ts' closed: the local "
+                "log no longer holds it and the manifest is not resolved on this node",
+                [Offset, StreamId],
+                ?DOMAIN
+            ),
+            {error, unavailable};
+        {error, Reason} ->
+            handoff_failed(StreamId, Offset, Reason)
     end.
+
+handoff_failed(StreamId, Offset, Reason) ->
+    ?LOG_WARNING(
+        "Failing the read at offset ~b of stream '~ts' closed: the local log no "
+        "longer holds it and the remote tier could not be opened (~p)",
+        [Offset, StreamId, Reason],
+        ?DOMAIN
+    ),
+    {error, unavailable}.
 
 %% The remote reader exited unexpectedly (a crash or an already-dead pid). Re-
 %% resolve the current offset and start a fresh reader so the subscription
@@ -1573,6 +1602,33 @@ resolve_without_cache_table_test() ->
     ?assertEqual(Err, resolve_remote_location(5, Config)),
     ?assertEqual(Err, resolve_remote_location(first, Config)),
     ?assertEqual(Err, resolve_remote_location({timestamp, 123}, Config)).
+
+%% A local reader whose next segment is gone hands off to the remote tier. When
+%% the remote tier's answer is unknown, the handoff fails closed instead of
+%% letting the reader move on to the next local segment.
+handoff_fails_closed_without_cache_table_test_() ->
+    {setup,
+        fun() ->
+            Prev = persistent_term:get(?COUNTER_KEY, undefined),
+            persistent_term:put(?COUNTER_KEY, counters:new(length(?COUNTERS), [])),
+            Prev
+        end,
+        fun
+            (undefined) -> persistent_term:erase(?COUNTER_KEY);
+            (Prev) -> persistent_term:put(?COUNTER_KEY, Prev)
+        end, fun(_) ->
+            Shared = osiris_log_shared:new(),
+            ok = osiris_log_shared:set_first_chunk_id(Shared, 100),
+            State = #?MODULE{config = #{name => <<"no-table-stream">>, shared => Shared}},
+            [
+                ?_assertEqual({error, unavailable}, maybe_become_remote(5, State)),
+                %% The local log holds the offset: its next segment is the next data.
+                ?_assertEqual(false, maybe_become_remote(100, State)),
+                ?_assertEqual(
+                    1, counters:get(persistent_term:get(?COUNTER_KEY), ?C_RESOLVE_FAILED_CLOSED)
+                )
+            ]
+        end}.
 
 %% A pending cache row means the plugin is attached but the manifest is not yet
 %% resolved: the remote tier's extent is unknown, so any spec that may live in

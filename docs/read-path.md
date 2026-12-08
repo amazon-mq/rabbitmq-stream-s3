@@ -134,6 +134,10 @@ When the remote reader exhausts the manifest and no new fragments are available,
 
 This transition is transparent to the consumer. The stream of chunks is continuous.
 
+### Transition to remote
+
+A local reader can find that its next segment is gone: local retention deleted it after the consumer fell behind. The log reader then resolves the offset against the manifest and opens a remote reader there. It moves on to the next local segment only when the remote tier cannot serve the offset. When the answer is unknown (the manifest is not resolved on this node, a group fetch fails, or the remote reader fails to start), the read fails with `{error, unavailable}` and the consumer keeps its position and retries, because the next local segment would skip the range the remote tier holds.
+
 ### Handling 404
 
 If a GET returns 404 (fragment deleted by retention between iterator creation and fetch):
