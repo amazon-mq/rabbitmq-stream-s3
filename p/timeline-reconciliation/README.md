@@ -22,7 +22,7 @@ Out of scope: fragments, groups and S3 objects (the manifest is a sequence of ch
 ### Decisions (`PSrc/Common.p`)
 
 - `OSIRIS`, the design. The result is `MATCH`, `TRUNCATE` to the last common chunk, or `RESET` to the leader's local floor. `truncate_to/4` either finds a common chunk or deletes the whole log, so there is no "cannot decide" result
-- `PREV_EMPTY`, the current `start_reading0/1`: open at `next_offset` with `empty` as the previous epoch and chunk, reset when `next_offset` is outside the local range, and retry when the local log is empty
+- `PREV_EMPTY`, `start_reading0/1` before reconciliation: open at `next_offset` with `empty` as the previous epoch and chunk, reset when `next_offset` is outside the local range, and retry when the local log is empty
 
 ### Monitors (`PSpec/`)
 

@@ -32,7 +32,7 @@ Out of scope: how the divergence arose and the choice of the cut (see `timeline-
 - The truncation deletes removed objects after the commit
 - A fragment that spans the cut is replaced by its prefix, and its group by a new group
 - Manifest-driven local retention trims only on a cached manifest written in the member's own epoch, on the leader and on replicas
-- Whenever the reader refreshes its manifest from the cache, on a 404 and at the end of the manifest, it checks the last chunk it delivered against the refreshed manifest's epoch history, fails if it is not on that timeline, and otherwise continues at its position. On a 404, the current code instead skips every fragment that starts at or below the missing one
+- Whenever the reader refreshes its manifest from the cache, on a 404 and at the end of the manifest, it checks the last chunk it delivered against the refreshed manifest's epoch history, fails if it is not on that timeline, and otherwise continues at its position. On a 404, the code before reconciliation instead skipped every fragment that starts at or below the missing one
 - Before handing off to the local log, the reader checks the last chunk it delivered against that log
 
 ### Monitors (`PSpec/`)

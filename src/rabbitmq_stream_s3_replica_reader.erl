@@ -137,10 +137,10 @@ returned by the functional core module.
     {manifests_resolved, ?C_MANIFESTS_RESOLVED, counter,
         "Number of times a non-empty manifest was resolved on startup"},
     {manifests_resolved_empty, ?C_MANIFESTS_RESOLVED_EMPTY, counter,
-        "Number of times a genuinely empty manifest was resolved on startup (a new "
-        "stream, or one whose metadata node exists but that has not persisted a "
-        "manifest). A transient resolution failure no longer counts here: it retries "
-        "instead, see manifest_resolution_failures"},
+        "Number of times an empty manifest was resolved on startup: a new stream, one "
+        "whose metadata node exists but that has not persisted a manifest, or one whose "
+        "manifest reconciliation reset. A transient resolution failure does not count "
+        "here: it retries instead, see manifest_resolution_failures"},
     {fragments_deleted, ?C_FRAGMENTS_DELETED, counter,
         "Number of fragment objects deleted by remote tier retention"},
     {groups_deleted, ?C_GROUPS_DELETED, counter,
@@ -1773,8 +1773,8 @@ on_reconciled(
 ) ->
     ?LOG_WARNING(
         "~ts remote tier diverged from the leader's timeline: truncated the manifest's "
-        "next offset from ~b to ~b and deleting ~b objects (manifest epochs ~w, leader "
-        "epochs ~w)",
+        "next offset from ~b to ~b, deleting the ~b objects it no longer references "
+        "(manifest epochs ~w, leader epochs ~w)",
         [StreamId, OldNext, NewNext, length(Deletions), OldEpochs, LeaderEpochs]
     ),
     inc(State, ?C_TIMELINE_TRUNCATIONS, 1),

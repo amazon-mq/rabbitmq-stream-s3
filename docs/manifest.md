@@ -279,7 +279,7 @@ When a writer starts up for a stream, the remote replica reader downloads the ma
 
 The reader then commits the result in its own epoch, even after a `match`, so that a deposed reader's commit that was in flight during the election cannot land after it. Only after that commit does the manifest reach this node's cache and the replicas, and the dropped and replaced objects are deleted. A stream that never committed a manifest is not committed here, because a root written before the first fragment would precede the stream's anchor.
 
-A truncation is logged at WARNING with both epoch histories and counted by `timeline_truncations`. A reset that shares no chunk is logged at WARNING and counted by `remote_tier_ahead_recoveries`, and a local-ahead reset is logged at INFO and counted by `local_log_ahead_recoveries`.
+A truncation is logged at WARNING with both epoch histories and counted by `timeline_truncations`. A reset that shares no chunk is logged at WARNING and counted by `remote_tier_ahead_recoveries`, and a local-ahead reset is logged at INFO and counted by `local_log_ahead_recoveries`. A local-ahead reset follows user retention trimming the leader's log past the manifest's next offset, or a leader whose log starts at that offset in an older epoch.
 
 ## Concurrency control
 

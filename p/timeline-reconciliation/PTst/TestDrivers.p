@@ -273,7 +273,8 @@ test tcRetentionGate [main = DriverRetentionGate]:
   assert Agreement, NoExtraLoss, LeaderTrimSafety in
   (union System, { DriverRetentionGate });
 
-/* Must fail with NoExtraLoss: the current reset discards valid history. */
+/* Must fail with NoExtraLoss: the reset before reconciliation discards valid
+   history. */
 test tcPrevEmptyOverDelete [main = DriverPrevEmptyCrashTail]:
   assert NoExtraLoss in
   (union System, { DriverPrevEmptyCrashTail });

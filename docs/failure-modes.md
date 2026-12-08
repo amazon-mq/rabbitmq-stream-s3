@@ -147,7 +147,7 @@ at 0 (manifest epochs [...], leader epochs [])
 
 **Trigger.** Local retention deletes a segment the replica reader has not yet uploaded. Most likely during an S3 outage or when local retention is aggressive relative to throughput.
 
-**Impact assessment.** The deleted offsets will never exist in the remote tier. A gap forms. Consumers requesting an offset inside the gap are repositioned to the next available offset (same behavior as a vanilla stream past its retention horizon).
+**Impact assessment.** The deleted offsets will never exist in the remote tier. The manifest must stay contiguous, so the recovery also discards everything the remote tier held below the gap, and GC deletes it: the stream's whole remote history, not just the gap. Consumers requesting an offset below the new floor are repositioned to the next available offset (same behavior as a vanilla stream past its retention horizon).
 
 **Detection.**
 

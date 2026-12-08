@@ -4,7 +4,7 @@ Models the decide-then-act window in `rabbitmq_stream_s3_gc` between an orphan s
 
 ## The race
 
-The sweep is safe under one assumption: `first_offset` only moves forward, so a snapshot floor is never above the live floor. A reset after a leader change, when the manifest shares no chunk with the leader's log (the `timeline_reset` plan of `reconcile_and_start/2`), breaks that assumption. A truncation does not, because it only lowers the next offset. It lowers `first_offset` and re-tiers live fragments, with fresh UIDs, at offsets below the snapshot floor:
+The sweep is safe under one assumption: `first_offset` only moves forward, so a snapshot floor is never above the live floor. A reset after a leader change, when the manifest shares no chunk with the leader's log (the `timeline_reset` plan of `reconcile_and_start/2`), breaks that assumption: it lowers `first_offset` and re-tiers live fragments, with fresh UIDs, at offsets below the snapshot floor. A truncation does not, because it only lowers the next offset. The race:
 
 1. The sweep captures a snapshot floor (`build_lookup`), e.g. `1000`
 2. A reset lowers the live floor to `850` and re-tiers `(850, uid2)` as live
