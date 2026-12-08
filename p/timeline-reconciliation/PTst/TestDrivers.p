@@ -110,6 +110,24 @@ machine DriverDesign {
 }
 
 /* No faults: every reconciliation must be a MATCH. */
+/* Commit two chunks in epoch 1 and let its reader upload them, elect, write in
+   the new epoch, and let user retention trim the new leader's log to the
+   manifest's next offset before the new reader starts. No faults. */
+fun BoundaryScript(): seq[Step] {
+  var a: seq[int];
+  a += (0, 0); a += (1, 1); a += (2, 0); a += (3, 1);
+  a += (4, 10); a += (5, 10); a += (6, 10); a += (7, 10); a += (8, 10); a += (9, 10);
+  a += (10, 6); a += (11, 0); a += (12, 1);
+  a += (13, 8); a += (14, 8); a += (15, 9);
+  return Script(a);
+}
+
+machine DriverBoundary {
+  start state Init {
+    entry { Start(WithScript(Cfg(OSIRIS, false, false, true, false, true, true), BoundaryScript())); }
+  }
+}
+
 machine DriverNoFaults {
   start state Init {
     entry { Start(Cfg(OSIRIS, false, false, false, false, true, true)); }
@@ -275,6 +293,12 @@ test tcNoFence [main = DriverNoFence]:
   assert Agreement, NoExtraLoss, LeaderTrimSafety in
   (union System, { DriverNoFence });
 
+/* Must hold: keeping a manifest that ends where the leader's log starts in a
+   later epoch, without faults. */
+test tcBoundaryMatch [main = DriverBoundary]:
+  assert Agreement, NoExtraLoss, LeaderTrimSafety in
+  (union System, { DriverBoundary });
+
 /* Reachability witnesses: each must fail with "Witness: ...". */
 test tcReachResetBelowFloor [main = DriverBelowFloor]:
   assert Witness in (union System, { DriverBelowFloor });
@@ -290,3 +314,6 @@ test tcReachResetWipe [main = DriverReachResetWipe]:
 
 test tcReachTruncateWipe [main = DriverWipeTail]:
   assert Witness in (union System, { DriverWipeTail });
+
+test tcReachBoundaryMatch [main = DriverBoundary]:
+  assert BoundaryWitness in (union System, { DriverBoundary });
