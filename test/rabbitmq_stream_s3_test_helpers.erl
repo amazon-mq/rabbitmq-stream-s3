@@ -90,27 +90,52 @@ seed_segments(_Dir, _Name, _Shared, [], _Offset, SegAcc, ChunkAcc) ->
         chunks => Chunks
     };
 seed_segments(Dir, Name, Shared, [{segment, ChunkSpecs} | Rest], Offset, SegAcc, ChunkAcc) ->
-    MaxSegSize =
-        case SegAcc of
-            [] -> 1_000_000_000;
-            _ -> 9
-        end,
     LogCfg = #{
         dir => Dir,
         name => Name,
         epoch => 1,
         shared => Shared,
-        max_segment_size_bytes => MaxSegSize,
+        max_segment_size_bytes => 1_000_000_000,
         log_hooks => undefined,
         readers_counter_fun => fun(_) -> ok end,
         options => #{}
     },
-    Log0 = osiris_log:init(LogCfg),
-    {Log1, NextOffset, SegChunks} = write_chunks(Log0, ChunkSpecs, Offset, []),
-    osiris_log:close(Log1),
+    {NextOffset, SegChunks} =
+        case {SegAcc, ChunkSpecs} of
+            {[#{num_chunks := PrevChunks} | _], [First | More]} ->
+                %% Roll by chunk count: a segment that reaches the limit rolls
+                %% before the next write. Osiris versions differ in when a
+                %% segment over the byte limit rolls.
+                {Offset1, FirstChunks} = with_max_segment_chunks(PrevChunks, fun() ->
+                    write_segment_chunks(LogCfg, [First], Offset)
+                end),
+                {Offset2, MoreChunks} = write_segment_chunks(LogCfg, More, Offset1),
+                {Offset2, FirstChunks ++ MoreChunks};
+            _ ->
+                write_segment_chunks(LogCfg, ChunkSpecs, Offset)
+        end,
     SegSize = lists:sum([maps:get(size, C) || C <- SegChunks]),
     SegMeta = #{offset => Offset, size => SegSize, num_chunks => length(SegChunks)},
     seed_segments(Dir, Name, Shared, Rest, NextOffset, [SegMeta | SegAcc], ChunkAcc ++ SegChunks).
+
+write_segment_chunks(LogCfg, ChunkSpecs, Offset) ->
+    Log0 = osiris_log:init(LogCfg),
+    {Log1, NextOffset, Chunks} = write_chunks(Log0, ChunkSpecs, Offset, []),
+    osiris_log:close(Log1),
+    {NextOffset, Chunks}.
+
+%% `osiris_log:init/1' reads the limit from the application environment.
+with_max_segment_chunks(Max, Fun) ->
+    Prev = application:get_env(osiris, max_segment_size_chunks),
+    ok = application:set_env(osiris, max_segment_size_chunks, Max),
+    try
+        Fun()
+    after
+        case Prev of
+            {ok, V} -> application:set_env(osiris, max_segment_size_chunks, V);
+            undefined -> application:unset_env(osiris, max_segment_size_chunks)
+        end
+    end.
 
 write_chunks(Log, [], Offset, Acc) ->
     {Log, Offset, lists:reverse(Acc)};
