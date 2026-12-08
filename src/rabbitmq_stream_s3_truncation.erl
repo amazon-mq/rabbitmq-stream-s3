@@ -68,11 +68,11 @@ holds other than its last. The new manifest holds the chunks in
 `[first_offset, H)`, where `H` is the offset that follows `ChunkId`, and its
 epoch history ends at `ChunkId`.
 
-Fails if an object cannot be read or written. Objects written before the
-failure are not referenced by any manifest and are left for the caller to
-delete or leak.
+Fails if an object cannot be read or written. The failure lists the objects
+written before it, which no manifest references, for the caller to delete.
 """.
--spec truncate(#manifest{}, osiris:offset(), io()) -> {ok, result()} | {error, term()}.
+-spec truncate(#manifest{}, osiris:offset(), io()) ->
+    {ok, result()} | {error, term(), [#fragment_ref{} | #group_ref{}]}.
 truncate(
     #manifest{
         first_offset = F,
@@ -85,15 +85,18 @@ truncate(
     ChunkId,
     Io
 ) when ChunkId >= F andalso ChunkId < N ->
-    try cut(Entries, ChunkId, N, Io) of
-        #cut{
+    try
+        NewEpochs = cut_epochs(Epochs, ChunkId),
+        {NewEpochs, cut(Entries, ChunkId, N, Io)}
+    of
+        {NewEpochs, #cut{
             entries = NewEntries,
             next_offset = NewNext,
             removed_bytes = Removed,
             deletions = Deletions,
             created = Created,
             replaced = Replaced
-        } ->
+        }} ->
             FirstLastTs =
                 case Replaced of
                     {F, LastTs} -> LastTs;
@@ -103,14 +106,16 @@ truncate(
                 next_offset = NewNext,
                 first_last_timestamp = FirstLastTs,
                 total_size = TotalSize - Removed,
-                epochs = cut_epochs(Epochs, ChunkId),
+                epochs = NewEpochs,
                 entries = NewEntries
             },
             ok = rabbitmq_stream_s3_manifest:assert_well_formed(New),
             {ok, #{manifest => New, deletions => Deletions, created => Created}}
     catch
         throw:{truncation_failed, Reason} ->
-            {error, Reason}
+            {error, Reason, []};
+        throw:{truncation_failed, Reason, Created} ->
+            {error, Reason, Created}
     end.
 
 %% Keep the epochs up to the one that holds the cut chunk, which now ends at
@@ -184,7 +189,14 @@ cut_entry(?ENTRY(Offset, FirstTs, LastTs, Kind, 0, Uid) = Entry, ChunkId, Upper,
             %% The cut is on the group's boundary.
             Cut#cut{entries = Entry, last_timestamp = LastTs};
         #cut{entries = NewChildren, last_timestamp = NewLastTs, deletions = D, created = C} = Cut ->
-            NewUid = io(write_group, [Kind, NewChildren], Io),
+            %% Every object this cut wrote so far is below this group.
+            NewUid =
+                try
+                    io(write_group, [Kind, NewChildren], Io)
+                catch
+                    throw:{truncation_failed, Reason} ->
+                        throw({truncation_failed, Reason, C})
+                end,
             Cut#cut{
                 entries = ?ENTRY(Offset, FirstTs, NewLastTs, Kind, 0, NewUid),
                 deletions = [GroupRef | D],

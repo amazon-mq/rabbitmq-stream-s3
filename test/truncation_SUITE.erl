@@ -17,6 +17,7 @@ all() ->
         cut_inside_a_grouped_fragment,
         cut_on_a_group_boundary,
         failed_write_returns_error,
+        failed_group_write_returns_the_written_prefix,
         malformed_index_returns_error,
         truncation_keeps_exactly_the_prefix
     ].
@@ -70,14 +71,30 @@ failed_write_returns_error(_Config) ->
     {Manifest, Store} = build(spec([3, 3, 3], none), 0),
     Io = (io(Store))#{write_prefix := fun(_, _, _) -> {error, timeout} end},
     ?assertEqual(
-        {error, {write_prefix, timeout}}, rabbitmq_stream_s3_truncation:truncate(Manifest, 4, Io)
+        {error, {write_prefix, timeout}, []},
+        rabbitmq_stream_s3_truncation:truncate(Manifest, 4, Io)
+    ).
+
+%% The prefix of fragment [3, 6) is written, and then its group's write fails:
+%% the failure lists the prefix, which no manifest references.
+failed_group_write_returns_the_written_prefix(_Config) ->
+    {Manifest, Store} = build(spec([3, 3, 3], 2), 0),
+    Uid = rabbitmq_stream_s3:uid(),
+    Io = (io(Store))#{
+        write_prefix := fun(_, _, _) -> {ok, Uid} end,
+        write_group := fun(_, _) -> {error, timeout} end
+    },
+    ?assertMatch(
+        {error, {write_group, timeout}, [#fragment_ref{offset = 3, uid = Uid}]},
+        rabbitmq_stream_s3_truncation:truncate(Manifest, 4, Io)
     ).
 
 malformed_index_returns_error(_Config) ->
     {Manifest, Store} = build(spec([3, 3, 3], none), 0),
     Io = (io(Store))#{read_index := fun(_) -> {ok, <<0:64, 0:64, 0:32, 1, 2, 3>>} end},
     ?assertMatch(
-        {error, {malformed_index, 4, _}}, rabbitmq_stream_s3_truncation:truncate(Manifest, 4, Io)
+        {error, {malformed_index, 4, _}, []},
+        rabbitmq_stream_s3_truncation:truncate(Manifest, 4, Io)
     ).
 
 %% ------------------------------------------------------------------

@@ -1565,8 +1565,10 @@ plan({truncate, ChunkId}, Manifest, _LeaderRange, #state{cfg = #cfg{stream = Str
                 created => Created,
                 old => Manifest
             }};
-        {error, _} = Err ->
-            Err
+        {error, Reason, Created} ->
+            %% No manifest references what the failed truncation wrote.
+            ok = delete_refs(StreamId, Created),
+            {error, Reason}
     end;
 plan(
     reset,
