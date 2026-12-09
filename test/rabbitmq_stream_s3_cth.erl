@@ -6,17 +6,22 @@
 CT hook for rabbitmq_stream_s3 test suites.
 
 Automatically sets up the FS backend, osiris data directory, and starts
-the plugin application. Add to a suite with:
+the plugin application. The plugin's logs go to `stream_s3.log` in the
+suite's `priv_dir`, and a peer's to `stream_s3.<node>.log`, because CT's log
+capture drops events that carry a logger domain. Add to a suite with:
 
     -ct_hooks([rabbitmq_stream_s3_cth]).
 """.
 
 -include_lib("common_test/include/ct.hrl").
 
+-define(LOG_HANDLER, stream_s3_file).
+
 %% CT hook callbacks
 -export([
     init/2,
     pre_init_per_suite/3,
+    pre_init_per_testcase/4,
     post_end_per_suite/4
 ]).
 
@@ -31,6 +36,7 @@ pre_init_per_suite(_SuiteName, Config, State) ->
     logger:set_handler_config(default, level, error),
 
     PrivDir = ?config(priv_dir, Config),
+    ok = add_log_file(filename:join(PrivDir, "stream_s3.log")),
 
     %% FS backend for remote tier storage.
     application:set_env(rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fs),
@@ -70,7 +76,13 @@ pre_init_per_suite(_SuiteName, Config, State) ->
 
     {[{osiris_dir, OsirisDir}, {remote_dir, RemoteDir} | Config], State}.
 
+%% Mark each test case in the log file, so its lines can be found.
+pre_init_per_testcase(_SuiteName, TestCase, Config, State) ->
+    logger:notice("=== test case ~p ===", [TestCase]),
+    {Config, State}.
+
 post_end_per_suite(_SuiteName, _Config, Return, State) ->
+    _ = logger:remove_handler(?LOG_HANDLER),
     case whereis(rabbitmq_stream_s3_sup) of
         undefined -> ok;
         %% proc_lib:stop uses the sys protocol. Plain exit/2 from a CTH
@@ -110,6 +122,9 @@ setup_peer(Config) ->
     ]),
     ok = erpc:call(Node, rabbitmq_stream_s3_api_fs, set_data_dir, [?config(remote_dir, Config)]),
 
+    LogFile = filename:join(PrivDir, "stream_s3." ++ atom_to_list(Node) ++ ".log"),
+    ok = erpc:call(Node, fun() -> add_log_file(LogFile) end),
+
     %% Start osiris and our supervisor on the peer.
     {ok, _} = erpc:call(Node, application, ensure_all_started, [osiris]),
     {ok, _} = erpc:call(Node, fun() ->
@@ -119,3 +134,18 @@ setup_peer(Config) ->
     end),
 
     {Peer, Node}.
+
+%% A file handler for every event at info and above, whatever its domain.
+add_log_file(Path) ->
+    ok = logger:set_primary_config(level, info),
+    _ = logger:remove_handler(?LOG_HANDLER),
+    logger:add_handler(?LOG_HANDLER, logger_std_h, #{
+        level => info,
+        config => #{file => Path},
+        filters => [{progress, {fun logger_filters:progress/2, stop}}],
+        formatter =>
+            {logger_formatter, #{
+                single_line => true,
+                template => [time, " ", level, " ", pid, " ", mfa, ":", line, " ", msg, "\n"]
+            }}
+    }).
