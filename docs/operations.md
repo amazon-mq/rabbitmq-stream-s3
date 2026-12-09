@@ -851,6 +851,30 @@ rabbitmq-streams stream_s3_gc my-stream --mode delete
 
 See [Garbage collection](#garbage-collection) below for the mechanism and safety guarantees.
 
+#### Manifest history
+
+With a grace period set (see [Manifest history](#manifest-history)), these commands read the kept roots straight from the remote tier and change nothing. Roots a deposed writer uploaded and never committed are listed too, and marked as not committed.
+
+```bash
+# The most recent kept roots, oldest first, with their revision, epoch,
+# commit time, parent, first entry, next offset and history bound.
+rabbitmq-streams stream_s3_history my-stream --vhost / --limit 20
+
+# The root that was current at a time, or at a revision, with its epoch
+# history, history and root entries. Without either, the current root.
+# A commit time is the clock of the node that committed the root, so --at is
+# approximate around a change of writer.
+rabbitmq-streams stream_s3_inspect my-stream --at 2026-12-08T14:00:00Z
+rabbitmq-streams stream_s3_inspect my-stream --revision 1042
+
+# What changed in the root between two revisions: header fields, and the
+# root entries removed and added. Groups are compared by identity and not
+# expanded.
+rabbitmq-streams stream_s3_diff my-stream 1042 1050
+```
+
+An old root can reference fragments that retention has already deleted, because fragments are not kept for the grace period.
+
 ### Inspect a replica reader
 
 ```erlang

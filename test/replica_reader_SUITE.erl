@@ -1700,6 +1700,28 @@ manifest_history_keeps_roots_and_groups(Config) ->
         #manifest{history = #manifest_history{oldest = FirstRef}, ref = LastRef} =
             rabbitmq_stream_s3_manifest_replica:get_manifest(?config(stream_id, Config)),
 
+        %% The CLI's reads: the history lists the kept roots in commit order,
+        %% all committed, and the inspection and diff read them back.
+        StreamId0 = ?config(stream_id, Config),
+        {ok, Listed} = rabbitmq_stream_s3_history_cli:history_for(StreamId0, 100),
+        ?assertEqual(
+            [R#manifest_ref.revision || {R, _} <- Roots], [maps:get(revision, L) || L <- Listed]
+        ),
+        ?assert(lists:all(fun(L) -> maps:get(committed, L) end, Listed)),
+        #manifest_ref{revision = FirstRev} = FirstRef,
+        #manifest_ref{revision = LastRev} = LastRef,
+        {ok, #{revision := FirstRev, entries := FirstEntries}} =
+            rabbitmq_stream_s3_history_cli:inspect_for(StreamId0, {revision, FirstRev}),
+        {ok, #{revision := LastRev, committed := true}} =
+            rabbitmq_stream_s3_history_cli:inspect_for(StreamId0, current),
+        {_, #root_meta{committed_at = FirstAt}} = hd(Roots),
+        {ok, #{revision := FirstRev}} =
+            rabbitmq_stream_s3_history_cli:inspect_for(StreamId0, {at, FirstAt}),
+        {ok, #{removed := Removed, added := Added}} =
+            rabbitmq_stream_s3_history_cli:diff_for(StreamId0, FirstRev, LastRev),
+        ?assert(Removed =/= [] orelse Added =/= []),
+        ?assert(lists:all(fun(E) -> lists:member(E, FirstEntries) end, Removed)),
+
         %% A grace period of 1 ms: the roots expire and the next commit raises
         %% the bound past the group.
         ok = application:set_env(rabbitmq_stream_s3, manifest_history_grace_period_ms, 1),
