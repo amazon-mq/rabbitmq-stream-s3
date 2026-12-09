@@ -68,6 +68,7 @@ groups() ->
             restarted_reader_keeps_the_timeline_check,
             read_continues_after_retention_once_it_has_delivered,
             local_to_remote_transition,
+            local_to_remote_transition_fails_closed,
             read_through_group,
             read_detects_crc_corruption,
             offset_spec_at_tier_boundary,
@@ -615,6 +616,49 @@ local_to_remote_transition(Config) ->
     %% Verify continuity: local read offsets 0-4, remote read offsets 5-9.
     AllRecords = LocalRecords ++ RemoteRecords,
     assert_sequential(AllRecords, 10).
+
+local_to_remote_transition_fails_closed(Config) ->
+    %% As in local_to_remote_transition, a local reader finds its next segment
+    %% gone. When the remote tier cannot be opened, the read fails instead of
+    %% moving on to the next local segment, which would skip the offsets the
+    %% remote tier holds. The consumer keeps its reader and retries.
+    ok = application:set_env(
+        rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fault
+    ),
+    ok = rabbitmq_stream_s3_api_fault:setup(),
+    #{next_offset := NextOffset} = seed_log(Config, [
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]}
+    ]),
+    WriterCfg0 = ?config(writer_cfg, Config),
+    {ok, Writer} = osiris_writer:start(maps:merge(WriterCfg0, #{log_hooks => undefined})),
+    flush_writer(Writer),
+    ReaderCfg = reader_config(Writer, Config),
+    {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
+    {ok, _, Iter, Reader1} = rabbitmq_stream_s3_log_reader:chunk_iterator(Reader0, 1, undefined),
+    LocalRecords = drain_iter(Iter, 0, []),
+    ?assertEqual(5, length(LocalRecords)),
+
+    #{shared := Shared} = ReaderCfg,
+    _ = start_replica_reader(Writer, Config, #{fragment_target_size => 500}),
+    await_offset(Config, NextOffset),
+    ?awaitMatch(F when F >= 10, osiris_log_shared:first_chunk_id(Shared), 2000),
+
+    %% Reading the fragment's index fails, so the reader cannot find offset 5 in
+    %% the remote tier.
+    ok = rabbitmq_stream_s3_api_fault:fail_matching(get_range, <<".fragment">>, slow_down),
+    ?assertEqual(
+        {error, unavailable},
+        rabbitmq_stream_s3_log_reader:chunk_iterator(Reader1, 1, undefined)
+    ),
+
+    %% Once S3 recovers, the same reader continues from the remote tier.
+    ok = rabbitmq_stream_s3_api_fault:reset(),
+    {ok, _, Iter2, Reader2} = rabbitmq_stream_s3_log_reader:chunk_iterator(Reader1, 1, undefined),
+    RemoteRecords = drain_iter(Iter2, 0, []),
+    ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader2)),
+    assert_sequential(LocalRecords ++ RemoteRecords, 10).
 
 read_through_group(Config) ->
     %% 5 segments, each producing a fragment (600 bytes > 500 target).

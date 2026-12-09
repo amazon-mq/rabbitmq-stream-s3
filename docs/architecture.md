@@ -18,6 +18,8 @@ The plugin is enabled via `rabbitmq-plugins enable rabbitmq_stream_s3`. RabbitMQ
 
 Disabling the plugin stops the supervision tree, which shuts down all replica readers (each traps exits and runs `terminate/2`, unregistering from the registry), and clears the osiris hooks (`log_hooks` and `log_reader` are unset from the osiris application environment). Re-enabling rediscovers existing streams and resumes uploading from where the manifest left off.
 
+If the plugin's supervision tree exits on its own instead, the plugin stops but its modules stay loaded. Only `log_hooks` is unset, so new stream members start without the plugin. `log_reader` stays set, because Osiris's own reader would move an offset below the local floor up to the floor, silently skipping the data the remote tier holds. The plugin's reader serves offsets at or above the local floor (including `next` and `last`) from the local log, and fails reads below it closed, as it does while the manifest is not resolved. This lasts until the plugin starts again or the node restarts.
+
 The plugin never blocks or interferes with the local write path. All upload work happens in background processes. S3 availability is a soft dependency: outages cause uploads to fall behind but do not affect publishing, replication, or local consumption.
 
 ## Supervision tree
