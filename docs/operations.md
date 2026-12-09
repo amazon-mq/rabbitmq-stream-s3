@@ -417,6 +417,7 @@ These metrics decompose disk-resident bytes by their position in the upload pipe
 | `rabbitmq_stream_s3_remote_tier_ahead_recoveries`      | counter | Times the replica reader discarded the remote manifest because no chunk in it is on the leader's timeline (after a leader election or data-directory loss) |
 | `rabbitmq_stream_s3_timeline_truncations`              | counter | Times the replica reader cut the tail of the remote manifest because it had diverged from the leader's timeline |
 | `rabbitmq_stream_s3_roots_expired`                     | counter | Kept manifest roots whose grace period passed, to be deleted by the root reaper |
+| `rabbitmq_stream_s3_manifest_regressions`              | counter | Persists refused because the new manifest's first or next offset is below the committed one's. Any increase is a bug, and the stream stops tiering until it is fixed |
 
 #### Retention
 

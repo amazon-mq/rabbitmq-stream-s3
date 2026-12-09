@@ -102,20 +102,21 @@ returned by the functional core module.
 -define(C_NONTRANSIENT_TRANSFER_RETRIES, 26).
 -define(C_TIMELINE_TRUNCATIONS, 27).
 -define(C_ROOTS_EXPIRED, 28).
+-define(C_MANIFEST_REGRESSIONS, 29).
 %% Counters above; gauges below. The macro ?NODE_COUNTERS filters by
 %% type, and seshat requires counter indexes to be 1..N sequential. Add
 %% new counters before this divider and renumber the gauges that follow.
--define(C_TRANSFERS_IN_FLIGHT, 29).
--define(C_LAST_PERSIST_TIMESTAMP_MS, 30).
--define(C_MANIFEST_FIRST_OFFSET, 31).
--define(C_MANIFEST_NEXT_OFFSET, 32).
--define(C_MANIFEST_FIRST_TIMESTAMP_MS, 33).
--define(C_REMOTE_BYTES, 34).
--define(C_REMOTE_MESSAGES, 35).
--define(C_BYTES_IN_ASSEMBLY, 36).
--define(C_BYTES_IN_TRANSFER, 37).
--define(C_BYTES_IN_PERSIST, 38).
--define(C_UPLOAD_STALLED_OFFSET, 39).
+-define(C_TRANSFERS_IN_FLIGHT, 30).
+-define(C_LAST_PERSIST_TIMESTAMP_MS, 31).
+-define(C_MANIFEST_FIRST_OFFSET, 32).
+-define(C_MANIFEST_NEXT_OFFSET, 33).
+-define(C_MANIFEST_FIRST_TIMESTAMP_MS, 34).
+-define(C_REMOTE_BYTES, 35).
+-define(C_REMOTE_MESSAGES, 36).
+-define(C_BYTES_IN_ASSEMBLY, 37).
+-define(C_BYTES_IN_TRANSFER, 38).
+-define(C_BYTES_IN_PERSIST, 39).
+-define(C_UPLOAD_STALLED_OFFSET, 40).
 
 -define(STREAM_COUNTERS, [
     {transfers_completed, ?C_TRANSFERS_COMPLETED, counter,
@@ -187,6 +188,8 @@ returned by the functional core module.
         "diverged from the leader's timeline"},
     {roots_expired, ?C_ROOTS_EXPIRED, counter,
         "Kept manifest roots whose grace period passed, to be deleted by the root reaper"},
+    {manifest_regressions, ?C_MANIFEST_REGRESSIONS, counter,
+        "Persists refused because the manifest lost range it covered; any increase is a bug"},
     {transfers_in_flight, ?C_TRANSFERS_IN_FLIGHT, gauge,
         "Fragments cut and submitted to the governor that have not yet completed"},
     {last_persist_timestamp_ms, ?C_LAST_PERSIST_TIMESTAMP_MS, gauge,
@@ -1295,16 +1298,36 @@ execute_effect(
     State0#state{tasks = Tasks, task_io = Io#{group => #{mon => MonRef}}};
 execute_effect(
     {start_persist, Manifest, Epoch, Reference, ExpectedRevision, _Edits},
-    #state{cfg = #cfg{stream = StreamId}, tasks = Tasks0, task_io = Io} = State
+    #state{cfg = #cfg{stream = StreamId}, core = Core, tasks = Tasks0, task_io = Io} = State
 ) ->
     Self = self(),
     %% The result is tagged with the generation the task was spawned in so a
     %% result that outlives a recovery is correlated to the right incarnation by
     %% the task model rather than by the monitor field alone.
     Gen = rabbitmq_stream_s3_replica_reader_tasks:generation(Tasks0),
+    %% A persist that would lose range the committed manifest covers is a bug:
+    %% the objects it drops would be deleted after the commit. It is refused,
+    %% and fails like any other persist.
+    Progress = rabbitmq_stream_s3_manifest:check_progress(
+        rabbitmq_stream_s3_replica_reader_core:persisted_manifest(Core), Manifest
+    ),
+    case Progress of
+        ok ->
+            ok;
+        {error, {manifest_regression, Details}} ->
+            inc(State, ?C_MANIFEST_REGRESSIONS, 1),
+            ?LOG_ERROR(
+                "~ts refusing to persist a manifest that loses range it covered: ~p",
+                [StreamId, Details]
+            )
+    end,
     {CommitPid, MonRef} = spawn_monitor(fun() ->
         logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_STREAM_S3}),
-        Result = do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision, false),
+        Result =
+            case Progress of
+                ok -> do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision, false);
+                {error, _} = Err -> Err
+            end,
         Self ! {persist_result, Gen, Result}
     end),
     %% step(spawn_persist) snapshots the model's pending bytes into the persist
