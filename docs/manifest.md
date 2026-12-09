@@ -115,9 +115,35 @@ Manifest objects are serialized in a custom binary format to minimize memory and
 |                                                               |
 |               +-----------------------------------------------|
 +---------------+                                               |
-| Number of epoch history entries (u32)                         |
+| Committed at (i64, system time in ms)                         |
 |               +-----------------------------------------------|
 +---------------+                                               |
+| Revision (u64)                                                |
+|               +-----------------------------------------------|
++---------------+---------------+                               |
+| Flags (u8)    | First entry (u64)                             |
++---------------+               +-------------------------------+
+|                               |                               |
++-------------------------------+                               |
+| Parent ref (20 bytes)                                         |
+:                                                               :
++---------------------------------------------------------------+
+| History first (u64)                                           |
+|                                                               |
++---------------------------------------------------------------+
+| Oldest kept root ref (20 bytes)                               |
+:                                                               :
++---------------------------------------------------------------+
+| Oldest kept root's first entry (u64)                          |
+|                                                               |
++---------------------------------------------------------------+
+| Number of kept resets (u32)                                   |
++---------------------------------------------------------------+
+| Kept resets                                                   |
+: (28 bytes each)                                               :
++---------------------------------------------------------------+
+| Number of epoch history entries (u32)                         |
++---------------------------------------------------------------+
 | Epoch history entries                                         |
 : (16 bytes each)                                               :
 :                                                               :
@@ -127,6 +153,16 @@ Manifest objects are serialized in a custom binary format to minimize memory and
 :                                                               :
 +---------------------------------------------------------------+
 ```
+
+The root records its own metadata after the shared header:
+
+- **Committed at**: the system time of the commit
+- **Revision**: the Khepri revision the root was committed at. The root's key holds it too
+- **Flags**: bit 0 is set when the root has a parent, bit 1 when a reset installed the root, and bit 2 when the root records a history
+- **First entry**: the first offset of the root's first entry, or `first_offset` for an empty root
+- **Parent ref**: the committed root this root replaced, as its revision (u64), epoch (u64) and UID (u32). Zero when bit 0 is clear
+
+The history fields record the kept roots when old roots are kept (see [History](#history)), and are zero when bit 2 is clear. A ref is a revision (u64), an epoch (u64) and a UID (u32), and a kept reset is the reset root's first entry (u64) followed by its ref.
 
 Each epoch history entry is an epoch (u64) followed by the last chunk ID (u64) the manifest holds in that epoch. See [Epoch history](#epoch-history).
 
@@ -269,6 +305,22 @@ One case departs from Osiris: when the leader's log starts at the manifest's `ne
 
 A manifest that holds no chunk can keep the history of the chunks retention or a reset removed, and the last of them ends at `next_offset`. When the leader's log holds that chunk's offset, the manifest matches if the chunk is on the leader's timeline and resets otherwise. Without that, it matches when its `next_offset` is the leader's first or next offset, unless the leader's log starts in an epoch older than the history's last, and resets otherwise, because another offset may not be a chunk boundary on the leader's timeline. The replica reader calls `reconcile/3` when it starts (see [Resolving the manifest](#resolving-the-manifest)).
 
+### History
+
+With `stream_s3.manifest_history.grace_period` set, a commit keeps the root it replaces, and a root is kept until the root after it was committed more than the grace period ago. A group object stays while any kept root references it, so retention, truncation and a reset delete fragments at once but leave the groups they drop.
+
+GC cannot read every kept root, so the root records a bound in its history: `first`, the lowest offset of the first entry of any root kept when it was committed. Every group in a root's tree starts at or after the root's first entry, so a group below `first` is in no kept root's tree, at any depth, and GC deletes it. Within one timeline a root's first entry is at or after its parent's, so the bound is the lowest of:
+
+- the first entry of the oldest kept root
+- the first entry of each kept root a reset installed, because a reset can start below every root before it
+- the root's own first entry
+
+Only the writer can compute the bound. It deletes old roots itself, so it knows which are kept, and it can tell committed roots from roots a deposed writer uploaded and never committed, which can start above a kept root. A deposed writer's root at a revision names the same parent as the committed one; the committed root is the parent that the roots at the next revision name, because a writer only builds on a committed root.
+
+The writer's root reaper runs periodically (`rabbitmq_stream_s3_history_reaper`). It deletes the roots below the oldest kept root that the last commit records, walks the chain forward from the oldest kept root to find the roots that expired, and runs the stream's GC sweep when the bound has risen since its last sweep. The walk lists the roots a page at a time and stops at the first root that has not expired. The oldest kept root a commit records only moves forward and a writer builds on the committed root, so a run on a deposed writer deletes no root that a newer writer keeps. The next commit records the new oldest kept root and drops the expired resets, so the bound rises only after the roots below it have expired. A change to the history does not start a commit of its own: each commit makes a root that later expires, so an idle stream would otherwise commit on every reaper run. The model is `p/gc-history`.
+
+When the grace period is set back to zero, a commit of a manifest that still has a history records itself as the oldest kept root and deletes the root before it. The root reaper deletes the roots below it, and once that root is the current one, nothing is left below it and no commit landed during the run, the writer drops the history. A commit during the run may have kept the current root, because the grace period was set above zero and back, or failed to delete it. The model is the drain part of `p/gc-history`.
+
 ### Resolving the manifest
 
 When a writer starts up for a stream, the remote replica reader downloads the manifest root from the remote tier and reconciles it with the writer's local log before uploading anything. It reads the log's range and epoch history with `osiris_writer:overview/1` and decides with `rabbitmq_stream_s3_timeline:reconcile/3` (see [Epoch history](#epoch-history)):
@@ -297,7 +349,7 @@ rabbitmq/
 │   │       ├── 00000000000012345678.79425118.group
 │   │       ├── 00000000000091234567.edabc41f.group
 │   │       ├── ...
-│   │       └── root.5.db868505.manifest   // the root, at epoch 5
+│   │       └── root.00000000000000000010.5.db868505.manifest   // the root, at revision 10 and epoch 5
 ```
 
 The UID of the manifest root is stored in [Khepri](https://github.com/rabbitmq/khepri) (RabbitMQ's metadata store) associated with the stream name. The Khepri tree looks like this:
@@ -315,6 +367,8 @@ rabbitmq
 │       └── ...
 └── ...
 ```
+
+The root's key also holds the Khepri version the root is committed at, its revision, so that a LIST returns a stream's roots in commit order. The commit is conditional on the current version, and Khepri increments the version by one on each write, so the revision is known before the object is uploaded.
 
 When updating the manifest, the remote replica reader first creates the manifest object in the remote tier. Because of the randomness in the UID, the new object can be written without conflict without any coordination. Then it updates the UID in Khepri with a conditional write: it sets a precondition that the current version of the Khepri tree node is the version it read. Khepri rejects the write if another writer has updated the tree node. When the precondition fails, the remote replica reader abandons the change, re-downloads the manifest and retries.
 

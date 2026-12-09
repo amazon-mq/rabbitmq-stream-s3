@@ -605,7 +605,17 @@ list(Prefix, Continuation, Opts) ->
             start -> undefined;
             _ -> Continuation
         end,
-    Params0 = [{<<"list-type">>, <<"2">>}, {<<"prefix">>, Prefix}],
+    Params0 =
+        case Opts of
+            #{start_after := StartAfter} ->
+                [
+                    {<<"start-after">>, StartAfter},
+                    {<<"list-type">>, <<"2">>},
+                    {<<"prefix">>, Prefix}
+                ];
+            #{} ->
+                [{<<"list-type">>, <<"2">>}, {<<"prefix">>, Prefix}]
+        end,
     Params1 =
         case ContinuationToken of
             undefined ->
@@ -616,7 +626,8 @@ list(Prefix, Continuation, Opts) ->
     Params = uri_string:compose_query(lists:keysort(1, Params1)),
     case request(<<"GET">>, <<"/?", Params/binary>>, #{}, <<>>, Opts) of
         {ok, #{status := 200, body := Body}} ->
-            {Keys, _TotalSize, NextToken} = decode_list_bucket_result(Body),
+            {KeysRev, _TotalSize, NextToken} = decode_list_bucket_result(Body),
+            Keys = lists:reverse(KeysRev),
             Next =
                 case NextToken of
                     undefined -> done;

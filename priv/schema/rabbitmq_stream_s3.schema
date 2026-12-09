@@ -218,6 +218,20 @@ end}.
 ]}.
 
 %%
+%% Manifest history (time travel)
+%%
+
+%% How long, in milliseconds, old manifest roots are kept after the root that
+%% replaced them was committed. Kept roots, and the group objects they
+%% reference, can be listed and inspected for debugging; fragments are still
+%% deleted when retention drops them. Zero, the default, keeps only the current
+%% root.
+
+{mapping, "stream_s3.manifest_history.grace_period", "rabbitmq_stream_s3.manifest_history_grace_period_ms", [
+    {datatype, integer}, {validators, ["non_negative_integer"]}
+]}.
+
+%%
 %% Automatic garbage collection
 %%
 

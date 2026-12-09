@@ -57,10 +57,43 @@
     size :: non_neg_integer()
 }).
 
-%% A pointer to a manifest root object.
+%% A pointer to a manifest root object. The revision is the Khepri revision the
+%% root was committed at, or would have been if its commit had succeeded.
 -record(manifest_ref, {
     epoch :: osiris:epoch(),
-    uid :: rabbitmq_stream_s3:uid()
+    uid :: rabbitmq_stream_s3:uid(),
+    revision = 0 :: non_neg_integer()
+}).
+
+%% What a root records about the kept roots when old roots are kept for a grace
+%% period (time travel).
+-record(manifest_history, {
+    %% The lowest offset of the first entry of any root that was kept when this
+    %% root was committed, this root included. GC deletes no group object below
+    %% it, because every group in a root's tree starts at or after the root's
+    %% first entry.
+    first :: osiris:offset(),
+    %% The oldest kept root and the offset of its first entry.
+    oldest :: #manifest_ref{},
+    oldest_first :: osiris:offset(),
+    %% The kept roots that a reset installed, each with the offset of its first
+    %% entry, oldest first. A reset can start below every root before it.
+    resets = [] :: [{osiris:offset(), #manifest_ref{}}]
+}).
+
+%% The metadata a root object records about itself, alongside the manifest.
+-record(root_meta, {
+    %% The Khepri revision the root was committed at.
+    revision = 0 :: non_neg_integer(),
+    %% The system time of the commit, in milliseconds.
+    committed_at = 0 :: integer(),
+    %% The committed root this root replaced, if any.
+    parent :: #manifest_ref{} | undefined,
+    %% Whether a reset installed this root.
+    reset = false :: boolean(),
+    %% The offset of the root's first entry. See
+    %% `rabbitmq_stream_s3_history:first_entry/1'.
+    first_entry = 0 :: osiris:offset()
 }).
 
 -define(FRAGMENT_VERSION, 1).
@@ -109,26 +142,25 @@
 %% = 49 bytes
 -define(MANIFEST_HEADER_SIZE, 49).
 
-%% The root has the shared header, then the epoch history, then the entries.
-%% The epoch history is a count followed by that many `?EPOCH_ENTRY/2' pairs.
--define(MANIFEST(
-    FirstOffset, NextOffset, FirstTs, FirstLastTs, TotalSize, NumEpochs, Epochs, Entries
-),
-    <<
-        ?MANIFEST_ROOT_MAGIC,
-        ?MANIFEST_ROOT_VERSION:32/unsigned,
-        FirstOffset:64/unsigned,
-        NextOffset:64/unsigned,
-        FirstTs:64/signed,
-        FirstLastTs:64/signed,
-        0:2/unsigned,
-        TotalSize:70/unsigned,
-        NumEpochs:32/unsigned,
-        Epochs:(NumEpochs * ?EPOCH_ENTRY_B)/binary,
-        %% Entries array:
-        Entries/binary
-    >>
-).
+%% The root has the shared header, then the root's own metadata and history,
+%% then the epoch history, then the entries. See
+%% `rabbitmq_stream_s3_manifest:serialize_root/2'.
+-define(ROOT_FLAG_PARENT, 1).
+-define(ROOT_FLAG_RESET, 2).
+-define(ROOT_FLAG_HISTORY, 4).
+
+%% The fixed part of the root's metadata after the shared header:
+%% * committed at (8), revision (8), flags (1), first entry (8)
+%% * parent revision (8), parent epoch (8), parent uid (4)
+%% * history first (8)
+%% * oldest revision (8), oldest epoch (8), oldest uid (4), oldest first (8)
+%% * number of resets (4)
+%% = 85 bytes
+-define(ROOT_META_SIZE, 85).
+
+%% A reset in the root's history: first entry (8), revision (8), epoch (8),
+%% uid (4).
+-define(RESET_ENTRY_B, 28).
 
 %% An entry of the root's epoch history: the last chunk ID the manifest holds
 %% in an epoch.
@@ -209,6 +241,12 @@
     %% The revision the manifest was last fetched or uploaded at.
     %% This is used for an optimistic concurrency control.
     revision = 0 :: rabbitmq_stream_s3_db:revision(),
+    %% The committed root the manifest was last fetched or uploaded as, or
+    %% `undefined' before the first commit. A commit records it as its parent.
+    ref :: #manifest_ref{} | undefined,
+    %% The history of the kept roots, or `undefined' when old roots are not
+    %% kept.
+    history :: #manifest_history{} | undefined,
     %% An array of entries. Use the `?ENTRY/6' macro to access entries.
     entries = <<>> :: rabbitmq_stream_s3:entries()
 }).
@@ -249,6 +287,9 @@
     %% The epoch history after the edit, or `undefined' to keep the
     %% manifest's. Only appends set it.
     epochs = undefined :: rabbitmq_stream_s3_manifest:epochs() | undefined,
+    %% The history of the kept roots after the edit, or `keep' to keep the
+    %% manifest's. Commits and the root reaper set it.
+    history = keep :: keep | #manifest_history{} | undefined,
     %% The difference in total segment size. Adds or removes from
     %% #manifest.total_size depending on the operation.
     size = 0 :: integer(),

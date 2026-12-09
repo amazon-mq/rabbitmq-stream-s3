@@ -11,7 +11,7 @@ The models target five numbered global invariants of the tiered-storage design, 
 | Invariant | Property | Models |
 | --- | --- | --- |
 | INV#1 | no lost acked data | `gc-reset`, `gc-reset-leading-group`, `gc-reset-multinode` |
-| INV#2 | no dangling reference (GC never deletes a live object) | `gc-reset`, `gc-leading-group`, `gc-reset-leading-group`, `gc-reset-multinode`, `gc-decision` |
+| INV#2 | no dangling reference (GC never deletes a live object) | `gc-reset`, `gc-leading-group`, `gc-reset-leading-group`, `gc-reset-multinode`, `gc-decision`, `gc-history` |
 | INV#3 | no unbounded leak (liveness) | `orphan-leak`, `trimmed-segment`, `manifest-replica-lifecycle` |
 | INV#4 | tier resolution total and gap-free | `read-resolution`, `tier-routing` |
 | INV#5 | monotonic frontier except a labeled reset (a truncation after a leader change lowers only the next offset) | `gc-reset`, `gc-reset-leading-group`, `gc-reset-multinode` |
@@ -43,6 +43,10 @@ A second, independent live-deletion guard in the GC seam: `classify_group` prote
 ### `gc-decision`
 
 The whole `rabbitmq_stream_s3_gc` reap decision in one state space: `build_lookup`, `classify`, and `still_dangling` composed, with all three classify reasons and the guards interacting rather than isolated. Re-proves each shipped guard load-bearing in the composed decision, and surfaces a gap the single-axis models miss: a reset that commits after the sweep snapshots, on a node whose cache has not applied the sync, reaps a live re-tier even with every shipped guard on. Models a proposed execute-time epoch re-validation that closes it. See [`gc-decision/README.md`](gc-decision/README.md).
+
+### `gc-history`
+
+GC of group objects once old manifest roots are kept for a grace period (time travel). A group stays in use while any kept root references it. Shows that GC must delete below the lowest first-entry offset of the kept roots, rather than below a floor with a leading-group exception, and that the writer must compute that bound and record it in the current root: after a reset, and with roots a deposed writer uploaded and never committed, GC cannot work it out from the roots in the bucket. It also shows that turning the history off leaves no root behind only if the writer drops the history after a reaper run that no commit landed during. See [`gc-history/README.md`](gc-history/README.md).
 
 ### `delete-stream-anchor`
 

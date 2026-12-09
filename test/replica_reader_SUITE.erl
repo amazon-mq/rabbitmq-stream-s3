@@ -105,6 +105,7 @@ groups() ->
             remote_retention_deletes_within_group,
             remote_retention_deletes_all_fragments,
             old_manifest_roots_deleted,
+            manifest_history_keeps_roots_and_groups,
             attach_to_stream_with_prior_retention,
             stale_retention_result_is_ignored,
             stale_persist_result_is_ignored,
@@ -615,8 +616,10 @@ records_epoch_history(Config) ->
     flush_writer(Writer2),
     ok = await_offset(StreamId, 150),
 
-    {ok, #{uid := Uid, epoch := 2}} = rabbitmq_stream_s3_db:get(StreamId),
-    Key = rabbitmq_stream_s3:manifest_key(StreamId, #manifest_ref{epoch = 2, uid = Uid}),
+    {ok, #{uid := Uid, epoch := 2, revision := Rev}} = rabbitmq_stream_s3_db:get(StreamId),
+    Key = rabbitmq_stream_s3:manifest_key(
+        StreamId, #manifest_ref{revision = Rev, epoch = 2, uid = Uid}
+    ),
     {ok, Data} = rabbitmq_stream_s3_api:get(Key, #{}),
     #manifest{next_offset = N, epochs = Epochs} = rabbitmq_stream_s3_manifest:parse_root(Data),
     %% Every epoch-one chunk was uploaded before the first epoch-two chunk, so
@@ -1662,6 +1665,120 @@ old_manifest_roots_deleted(Config) ->
         end,
         2000
     ).
+
+%% With a grace period, old roots and the group objects retention dropped are
+%% kept, and each root names the root it replaced. Once the grace period has
+%% passed and a commit records it, the roots are deleted and the groups below
+%% the new bound reclaimed. With the grace period back at zero, the history is
+%% dropped and only the current root remains.
+manifest_history_keeps_roots_and_groups(Config) ->
+    ok = application:set_env(rabbitmq_stream_s3, manifest_history_grace_period_ms, 3_600_000),
+    ok = application:set_env(rabbitmq_stream_s3, manifest_history_reap_interval_ms, 100),
+    try
+        #{next_offset := NextOffset} = seed_log(
+            Config, [{segment, [{chunk, #{records => 5, size => 600}}]} || _ <- lists:seq(1, 6)]
+        ),
+        Writer = start_writer(
+            Config,
+            #{retention => [{max_bytes, 1500}]},
+            #{fragment_target_size => 500, rebalance_threshold => 4}
+        ),
+        await_offset(Config, NextOffset),
+        ?awaitMatch([20, 25], list_fragment_offsets(Config), 2000),
+        %% Retention dropped the group, and the group object is kept.
+        ?assertMatch([_], metadata_files(Config, ".group")),
+        Roots = root_metas(Config),
+        ?assert(length(Roots) >= 2),
+        [{FirstRef, #root_meta{parent = undefined}} | _] = Roots,
+        ?assert(
+            lists:all(
+                fun({{Parent, _}, {_, #root_meta{parent = P}}}) -> P =:= Parent end,
+                lists:zip(lists:droplast(Roots), tl(Roots))
+            )
+        ),
+        {LastRef, _} = lists:last(Roots),
+        #manifest{history = #manifest_history{oldest = FirstRef}, ref = LastRef} =
+            rabbitmq_stream_s3_manifest_replica:get_manifest(?config(stream_id, Config)),
+
+        %% The CLI's reads: the history lists the kept roots in commit order,
+        %% all committed, and the inspection and diff read them back.
+        StreamId0 = ?config(stream_id, Config),
+        {ok, Listed} = rabbitmq_stream_s3_history_cli:history_for(StreamId0, 100),
+        ?assertEqual(
+            [R#manifest_ref.revision || {R, _} <- Roots], [maps:get(revision, L) || L <- Listed]
+        ),
+        ?assert(lists:all(fun(L) -> maps:get(committed, L) end, Listed)),
+        #manifest_ref{revision = FirstRev} = FirstRef,
+        #manifest_ref{revision = LastRev} = LastRef,
+        {ok, #{revision := FirstRev, entries := FirstEntries}} =
+            rabbitmq_stream_s3_history_cli:inspect_for(StreamId0, {revision, FirstRev}),
+        {ok, #{revision := LastRev, committed := true}} =
+            rabbitmq_stream_s3_history_cli:inspect_for(StreamId0, current),
+        {_, #root_meta{committed_at = FirstAt}} = hd(Roots),
+        {ok, #{revision := FirstRev}} =
+            rabbitmq_stream_s3_history_cli:inspect_for(StreamId0, {at, FirstAt}),
+        {ok, #{removed := Removed, added := Added}} =
+            rabbitmq_stream_s3_history_cli:diff_for(StreamId0, FirstRev, LastRev),
+        ?assert(Removed =/= [] orelse Added =/= []),
+        ?assert(lists:all(fun(E) -> lists:member(E, FirstEntries) end, Removed)),
+
+        %% A grace period of 1 ms: the roots expire and the next commit raises
+        %% the bound past the group.
+        ok = application:set_env(rabbitmq_stream_s3, manifest_history_grace_period_ms, 1),
+        ok = write_until(Writer, fun() -> metadata_files(Config, ".group") =:= [] end),
+        ?assert(length(root_metas(Config)) < length(Roots) + 10),
+
+        %% No grace period: the history is dropped and one root remains.
+        ok = application:set_env(rabbitmq_stream_s3, manifest_history_grace_period_ms, 0),
+        StreamId = ?config(stream_id, Config),
+        ok = write_until(Writer, fun() ->
+            #manifest{history = H} = rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId),
+            H =:= undefined
+        end),
+        ?awaitMatch([_], root_metas(Config), 2000)
+    after
+        application:unset_env(rabbitmq_stream_s3, manifest_history_grace_period_ms),
+        application:unset_env(rabbitmq_stream_s3, manifest_history_reap_interval_ms)
+    end.
+
+metadata_files(Config, Suffix) ->
+    Dir = ?config(remote_dir, Config),
+    MetadataDir = filename:join([
+        Dir, <<"rabbitmq/stream">>, ?config(stream_id, Config), <<"metadata">>
+    ]),
+    {ok, Files} = file:list_dir(MetadataDir),
+    lists:sort([F || F <- Files, lists:suffix(Suffix, F)]).
+
+%% The stream's roots in key order, which is commit order, with their metadata.
+root_metas(Config) ->
+    [
+        begin
+            {ok, Ref} = rabbitmq_stream_s3:parse_root_filename(list_to_binary(F)),
+            Key = rabbitmq_stream_s3:manifest_key(?config(stream_id, Config), Ref),
+            {ok, Data} = rabbitmq_stream_s3_api:get(Key),
+            {ok, Meta, _History} = rabbitmq_stream_s3_manifest:parse_root_meta(Data),
+            {Ref, Meta}
+        end
+     || F <- metadata_files(Config, ".manifest")
+    ].
+
+%% Publish one record at a time, letting the root reaper run in between, until
+%% Done holds.
+write_until(Writer, Done) ->
+    write_until(Writer, Done, 50).
+
+write_until(_Writer, _Done, 0) ->
+    {error, timeout};
+write_until(Writer, Done, N) ->
+    case Done() of
+        true ->
+            ok;
+        false ->
+            osiris_writer:write(Writer, binary:copy(<<"x">>, 600)),
+            flush_writer(Writer),
+            timer:sleep(300),
+            write_until(Writer, Done, N - 1)
+    end.
 
 attach_to_stream_with_prior_retention(Config) ->
     %% Simulates enabling the plugin on a stream that has already undergone

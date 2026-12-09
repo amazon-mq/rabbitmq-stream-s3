@@ -76,6 +76,8 @@ efficiently using the `rabbitmq_stream_s3_array` module.
     offset_filename/2,
     ref_key/2,
     manifest_key/2,
+    root_prefix/1,
+    parse_root_filename/1,
     group_key/2,
     group_name/1,
     next_group/1,
@@ -147,12 +149,50 @@ ref_key(StreamId, #fragment_ref{} = Ref) -> fragment_key(StreamId, Ref);
 ref_key(StreamId, #group_ref{} = Ref) -> group_key(StreamId, Ref);
 ref_key(StreamId, #manifest_ref{} = Ref) -> manifest_key(StreamId, Ref).
 
--doc "Creates the key for the given stream and manifest ref".
+-doc """
+Creates the key for the given stream and manifest ref. The revision comes first
+and is padded, so a LIST returns a stream's roots in commit order.
+""".
 -spec manifest_key(stream_id(), #manifest_ref{}) -> key().
-manifest_key(StreamId, #manifest_ref{epoch = Epoch, uid = Uid}) when is_binary(StreamId) ->
+manifest_key(StreamId, #manifest_ref{revision = Revision, epoch = Epoch, uid = Uid}) when
+    is_binary(StreamId)
+->
     EpochBin = integer_to_binary(Epoch),
-    <<"rabbitmq/stream/", StreamId/binary, "/metadata/root.", EpochBin/binary, $.,
-        (format_uid(Uid))/binary, ".manifest">>.
+    <<
+        (root_prefix(StreamId))/binary,
+        (pad_zeroes(Revision))/binary,
+        $.,
+        EpochBin/binary,
+        $.,
+        (format_uid(Uid))/binary,
+        ".manifest"
+    >>.
+
+-doc "The prefix of every root key of a stream.".
+-spec root_prefix(stream_id()) -> key().
+root_prefix(StreamId) when is_binary(StreamId) ->
+    <<"rabbitmq/stream/", StreamId/binary, "/metadata/root.">>.
+
+-doc """
+Parses the filename of a root key, the part after `metadata/`. Returns the
+ref, or `error` for any other filename.
+""".
+-spec parse_root_filename(binary()) -> {ok, #manifest_ref{}} | error.
+parse_root_filename(Filename) ->
+    case binary:split(Filename, <<".">>, [global]) of
+        [<<"root">>, RevBin, EpochBin, UidBin, <<"manifest">>] ->
+            try
+                {ok, #manifest_ref{
+                    revision = binary_to_integer(RevBin),
+                    epoch = binary_to_integer(EpochBin),
+                    uid = binary_to_integer(UidBin, 16)
+                }}
+            catch
+                error:badarg -> error
+            end;
+        _ ->
+            error
+    end.
 
 -spec manifest_key(stream_id(), binary(), uid(), binary()) -> key().
 manifest_key(StreamId, Prefix, Uid, Suffix) when
@@ -287,6 +327,11 @@ key_stream_id_test() ->
     ?assertEqual(
         StreamId, key_stream_id(manifest_key(StreamId, #manifest_ref{epoch = 1, uid = 2}))
     ),
+    Ref = #manifest_ref{revision = 12, epoch = 3, uid = 16#00ab00cd},
+    <<"rabbitmq/stream/__my-stream/metadata/", Filename/binary>> = manifest_key(StreamId, Ref),
+    ?assertEqual(<<"root.00000000000000000012.3.00ab00cd.manifest">>, Filename),
+    ?assertEqual({ok, Ref}, parse_root_filename(Filename)),
+    ?assertEqual(error, parse_root_filename(<<"00000000000000000012.00ab00cd.group">>)),
     %% Keys which this plugin never writes.
     ?assertEqual(undefined, key_stream_id(<<"some/other/key">>)),
     ?assertEqual(undefined, key_stream_id(<<"rabbitmq/stream/">>)),

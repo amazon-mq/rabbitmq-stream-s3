@@ -287,7 +287,7 @@ step(recover, #tasks{generation = G}) ->
 %% call.
 %%----------------------------------------------------------------------------
 
-classify_persist({ok, Revision}) -> {deliver, persist_complete, Revision};
+classify_persist({ok, Commit}) -> {deliver, persist_complete, Commit};
 classify_persist({error, {conflict, _}}) -> {deliver, persist_failed, conflict};
 classify_persist({error, Reason}) -> {deliver, persist_failed, Reason}.
 
