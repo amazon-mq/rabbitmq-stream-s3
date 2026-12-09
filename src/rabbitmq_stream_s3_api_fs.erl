@@ -191,14 +191,25 @@ delete(Keys, Opts) when is_list(Keys) andalso is_map(Opts) ->
         end
     end).
 
-list(Prefix, _Continuation, _Opts) when is_binary(Prefix) ->
-    Path = key_to_path(Prefix),
-    Keys = [
-        path_to_key(list_to_binary(F))
-     || F <- filelib:wildcard(binary_to_list(filename:join(Path, "**/*"))),
-        not filelib:is_dir(F)
-    ],
-    {ok, Keys, done}.
+%% A prefix need not end at a directory, as with the root prefix
+%% `metadata/root.', so this lists the prefix's directory and filters.
+list(Prefix, _Continuation, Opts) when is_binary(Prefix) ->
+    Dir =
+        case binary:last(Prefix) of
+            $/ -> key_to_path(Prefix);
+            _ -> filename:dirname(key_to_path(Prefix))
+        end,
+    Keys = lists:sort([
+        Key
+     || F <- filelib:wildcard(binary_to_list(filename:join(Dir, "**/*"))),
+        not filelib:is_dir(F),
+        Key <- [path_to_key(list_to_binary(F))],
+        binary:longest_common_prefix([Key, Prefix]) =:= byte_size(Prefix)
+    ]),
+    case Opts of
+        #{start_after := StartAfter} -> {ok, [K || K <- Keys, K > StartAfter], done};
+        #{} -> {ok, Keys, done}
+    end.
 
 %% The file-system backend's "bucket" is its data directory. It is accessible
 %% when the directory exists or can be created, mirroring the on-demand

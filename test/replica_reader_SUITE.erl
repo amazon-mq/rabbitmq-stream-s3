@@ -615,8 +615,10 @@ records_epoch_history(Config) ->
     flush_writer(Writer2),
     ok = await_offset(StreamId, 150),
 
-    {ok, #{uid := Uid, epoch := 2}} = rabbitmq_stream_s3_db:get(StreamId),
-    Key = rabbitmq_stream_s3:manifest_key(StreamId, #manifest_ref{epoch = 2, uid = Uid}),
+    {ok, #{uid := Uid, epoch := 2, revision := Rev}} = rabbitmq_stream_s3_db:get(StreamId),
+    Key = rabbitmq_stream_s3:manifest_key(
+        StreamId, #manifest_ref{revision = Rev, epoch = 2, uid = Uid}
+    ),
     {ok, Data} = rabbitmq_stream_s3_api:get(Key, #{}),
     #manifest{next_offset = N, epochs = Epochs} = rabbitmq_stream_s3_manifest:parse_root(Data),
     %% Every epoch-one chunk was uploaded before the first epoch-two chunk, so

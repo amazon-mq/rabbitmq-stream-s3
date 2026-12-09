@@ -620,7 +620,7 @@ classify_group(StreamId, Key, _Info) ->
 %%
 %% Fragment keys: rabbitmq/stream/<StreamId>/data/<offset>.<uid>.fragment
 %% Group keys:   rabbitmq/stream/<StreamId>/metadata/<offset>.<uid>.<kind>
-%% Manifest keys: rabbitmq/stream/<StreamId>/metadata/root.<epoch>.<uid>.manifest
+%% Manifest keys: rabbitmq/stream/<StreamId>/metadata/root.<revision>.<epoch>.<uid>.manifest
 -spec parse_key(rabbitmq_stream_s3:key()) ->
     {data, stream_id(), osiris:offset()}
     | {group, stream_id(), osiris:offset()}
@@ -645,10 +645,13 @@ parse_data_filename(StreamId, Filename) ->
             unknown
     end.
 
+parse_metadata_filename(StreamId, <<"root.", _/binary>> = Filename) ->
+    case rabbitmq_stream_s3:parse_root_filename(Filename) of
+        {ok, #manifest_ref{epoch = Epoch}} -> {manifest, StreamId, Epoch};
+        error -> unknown
+    end;
 parse_metadata_filename(StreamId, Filename) ->
     case binary:split(Filename, <<".">>, [global]) of
-        [<<"root">>, EpochBin, _Uid, <<"manifest">>] ->
-            {manifest, StreamId, binary_to_integer(EpochBin)};
         [OffsetBin, _Uid, Kind] when
             Kind =:= <<"group">> orelse Kind =:= <<"kgroup">> orelse Kind =:= <<"mgroup">>
         ->
@@ -709,7 +712,7 @@ parse_key_mega_group_test() ->
     ?assertEqual({group, <<"s">>, 5000}, parse_key(Key)).
 
 parse_key_manifest_test() ->
-    Key = <<"rabbitmq/stream/my_stream/metadata/root.3.aabb0011.manifest">>,
+    Key = <<"rabbitmq/stream/my_stream/metadata/root.00000000000000000007.3.aabb0011.manifest">>,
     ?assertEqual({manifest, <<"my_stream">>, 3}, parse_key(Key)).
 
 %% Helpers for the classify/leading-group tests.
@@ -802,7 +805,7 @@ leading_group_info_kilo_group_skips_test() ->
     ?assertEqual({none, true}, leading_group_info(<<"s">>, #manifest{entries = Entries})).
 
 parse_key_manifest_epoch_zero_test() ->
-    Key = <<"rabbitmq/stream/s/metadata/root.0.aabb0011.manifest">>,
+    Key = <<"rabbitmq/stream/s/metadata/root.00000000000000000007.0.aabb0011.manifest">>,
     ?assertEqual({manifest, <<"s">>, 0}, parse_key(Key)).
 
 parse_key_unknown_test() ->
@@ -843,7 +846,7 @@ classify_fragment_at_first_offset_test() ->
 
 classify_manifest_stale_epoch_test() ->
     Lookup = #{<<"s">> => #{epoch => 5, first_offset => 0}},
-    Key = <<"rabbitmq/stream/s/metadata/root.3.aabb0011.manifest">>,
+    Key = <<"rabbitmq/stream/s/metadata/root.00000000000000000007.3.aabb0011.manifest">>,
     ?assertEqual(
         {ok, #{stream_id => <<"s">>, key => Key, reason => stale_epoch}},
         classify(Key, Lookup)
@@ -852,7 +855,7 @@ classify_manifest_stale_epoch_test() ->
 classify_manifest_current_epoch_test() ->
     %% Current epoch is NOT garbage.
     Lookup = #{<<"s">> => #{epoch => 3, first_offset => 0}},
-    Key = <<"rabbitmq/stream/s/metadata/root.3.aabb0011.manifest">>,
+    Key = <<"rabbitmq/stream/s/metadata/root.00000000000000000007.3.aabb0011.manifest">>,
     ?assertEqual(skip, classify(Key, Lookup)).
 
 %% An unrecognised key format is skipped outright.
@@ -871,7 +874,7 @@ classify_unknown_stream_is_no_anchor_candidate_test() ->
     ),
     GroupKey = <<"rabbitmq/stream/gone/metadata/00000000000000000500.aabbccdd.group">>,
     ?assertMatch({ok, #{reason := no_anchor}}, classify(GroupKey, Lookup)),
-    ManifestKey = <<"rabbitmq/stream/gone/metadata/root.3.aabb0011.manifest">>,
+    ManifestKey = <<"rabbitmq/stream/gone/metadata/root.00000000000000000007.3.aabb0011.manifest">>,
     ?assertMatch({ok, #{reason := no_anchor}}, classify(ManifestKey, Lookup)).
 
 %% An in-lookup object at or above the floor is live and skipped, not a candidate.
@@ -937,7 +940,7 @@ still_dangling_respects_live_first_offset_test_() ->
             StaleManifest = #{
                 stream_id => StreamId,
                 key =>
-                    <<"rabbitmq/stream/gc-revalidate-stream/metadata/root.1.0000aabb.manifest">>,
+                    <<"rabbitmq/stream/gc-revalidate-stream/metadata/root.00000000000000000007.1.0000aabb.manifest">>,
                 reason => stale_epoch
             },
             [

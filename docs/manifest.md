@@ -115,9 +115,35 @@ Manifest objects are serialized in a custom binary format to minimize memory and
 |                                                               |
 |               +-----------------------------------------------|
 +---------------+                                               |
-| Number of epoch history entries (u32)                         |
+| Committed at (i64, system time in ms)                         |
 |               +-----------------------------------------------|
 +---------------+                                               |
+| Revision (u64)                                                |
+|               +-----------------------------------------------|
++---------------+---------------+                               |
+| Flags (u8)    | First entry (u64)                             |
++---------------+               +-------------------------------+
+|                               |                               |
++-------------------------------+                               |
+| Parent ref (20 bytes)                                         |
+:                                                               :
++---------------------------------------------------------------+
+| History first (u64)                                           |
+|                                                               |
++---------------------------------------------------------------+
+| Oldest kept root ref (20 bytes)                               |
+:                                                               :
++---------------------------------------------------------------+
+| Oldest kept root's first entry (u64)                          |
+|                                                               |
++---------------------------------------------------------------+
+| Number of kept resets (u32)                                   |
++---------------------------------------------------------------+
+| Kept resets                                                   |
+: (28 bytes each)                                               :
++---------------------------------------------------------------+
+| Number of epoch history entries (u32)                         |
++---------------------------------------------------------------+
 | Epoch history entries                                         |
 : (16 bytes each)                                               :
 :                                                               :
@@ -127,6 +153,16 @@ Manifest objects are serialized in a custom binary format to minimize memory and
 :                                                               :
 +---------------------------------------------------------------+
 ```
+
+The root records its own metadata after the shared header:
+
+- **Committed at**: the system time of the commit
+- **Revision**: the Khepri revision the root was committed at. The root's key holds it too
+- **Flags**: bit 0 is set when the root has a parent, bit 1 when a reset installed the root, and bit 2 when the root records a history
+- **First entry**: the first offset of the root's first entry, or `first_offset` for an empty root
+- **Parent ref**: the committed root this root replaced, as its revision (u64), epoch (u64) and UID (u32). Zero when bit 0 is clear
+
+The history fields record the kept roots when old roots are kept, and are zero when bit 2 is clear. A ref is a revision (u64), an epoch (u64) and a UID (u32), and a kept reset is the reset root's first entry (u64) followed by its ref.
 
 Each epoch history entry is an epoch (u64) followed by the last chunk ID (u64) the manifest holds in that epoch. See [Epoch history](#epoch-history).
 
@@ -297,7 +333,7 @@ rabbitmq/
 │   │       ├── 00000000000012345678.79425118.group
 │   │       ├── 00000000000091234567.edabc41f.group
 │   │       ├── ...
-│   │       └── root.5.db868505.manifest   // the root, at epoch 5
+│   │       └── root.00000000000000000010.5.db868505.manifest   // the root, at revision 10 and epoch 5
 ```
 
 The UID of the manifest root is stored in [Khepri](https://github.com/rabbitmq/khepri) (RabbitMQ's metadata store) associated with the stream name. The Khepri tree looks like this:
@@ -315,6 +351,8 @@ rabbitmq
 │       └── ...
 └── ...
 ```
+
+The root's key also holds the Khepri version the root is committed at, its revision, so that a LIST returns a stream's roots in commit order. The commit is conditional on the current version, and Khepri increments the version by one on each write, so the revision is known before the object is uploaded.
 
 When updating the manifest, the remote replica reader first creates the manifest object in the remote tier. Because of the randomness in the UID, the new object can be written without conflict without any coordination. Then it updates the UID in Khepri with a conditional write: it sets a precondition that the current version of the Khepri tree node is the version it read. Khepri rejects the write if another writer has updated the tree node. When the precondition fails, the remote replica reader abandons the change, re-downloads the manifest and retries.
 

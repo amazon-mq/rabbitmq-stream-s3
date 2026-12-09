@@ -33,6 +33,8 @@ all() ->
         apply_edit_rejects_negative_total_size,
         root_round_trips_epochs,
         root_round_trips_empty,
+        root_round_trips_meta_and_history,
+        edit_carries_history,
         root_rejects_other_versions,
         append_epochs_continues_and_extends,
         append_epochs_rejects_regressions,
@@ -280,6 +282,48 @@ root_round_trips_empty(_Config) ->
     M = #manifest{first_offset = 7, next_offset = 7},
     Bin = rabbitmq_stream_s3_manifest:serialize_root(M),
     ?assertEqual(M, rabbitmq_stream_s3_manifest:parse_root(Bin)).
+
+%% A root records its own metadata and the history of the kept roots, and the
+%% metadata can be read from a prefix of the object.
+root_round_trips_meta_and_history(_Config) ->
+    Ref = fun(R) -> #manifest_ref{revision = R, epoch = 2, uid = 16#a0 + R} end,
+    History = #manifest_history{
+        first = 300, oldest = Ref(4), oldest_first = 800, resets = [{300, Ref(9)}]
+    },
+    M = (mk_manifest([0, 1, 2], 300))#manifest{epochs = [{2, 2}], history = History},
+    Meta = #root_meta{
+        revision = 11, committed_at = 1_700_000, parent = Ref(10), reset = false, first_entry = 0
+    },
+    Bin = rabbitmq_stream_s3_manifest:serialize_root(M, Meta),
+    ?assertEqual(M, rabbitmq_stream_s3_manifest:parse_root(Bin)),
+    ?assertEqual({ok, Meta, History}, rabbitmq_stream_s3_manifest:parse_root_meta(Bin)),
+    Prefix = binary:part(Bin, 0, ?MANIFEST_HEADER_SIZE + ?ROOT_META_SIZE + ?RESET_ENTRY_B),
+    ?assertEqual({ok, Meta, History}, rabbitmq_stream_s3_manifest:parse_root_meta(Prefix)),
+    ?assertEqual(
+        incomplete, rabbitmq_stream_s3_manifest:parse_root_meta(binary:part(Prefix, 0, 100))
+    ),
+    %% A root with no parent and no history, as a reset installs it.
+    Reset = #root_meta{revision = 1, committed_at = 5, reset = true, first_entry = 7},
+    Empty = #manifest{first_offset = 7, next_offset = 7},
+    ?assertEqual(
+        {ok, Reset, undefined},
+        rabbitmq_stream_s3_manifest:parse_root_meta(
+            rabbitmq_stream_s3_manifest:serialize_root(Empty, Reset)
+        )
+    ).
+
+%% An edit can carry the history, and an edit that does not keeps it.
+edit_carries_history(_Config) ->
+    History = #manifest_history{
+        first = 5, oldest = #manifest_ref{epoch = 1, uid = 1}, oldest_first = 5
+    },
+    M0 = mk_manifest([0, 1], 200),
+    Edit = (rabbitmq_stream_s3_manifest:new_edit(M0))#edit{history = History},
+    M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
+    ?assertEqual(History, M1#manifest.history),
+    ?assertEqual(M0#manifest{history = History}, M1),
+    M2 = rabbitmq_stream_s3_manifest:apply_edit(rabbitmq_stream_s3_manifest:new_edit(M1), M1),
+    ?assertEqual(History, M2#manifest.history).
 
 %% Roots of other versions are rejected, including version 1 roots, which have
 %% no epoch history.

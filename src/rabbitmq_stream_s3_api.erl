@@ -31,6 +31,7 @@ file-system operations. Use that in non-unit tests.
     delete/2,
     list/1,
     list/2,
+    list/3,
     check_bucket/0,
     check_bucket/1,
     match_async/3,
@@ -49,7 +50,9 @@ file-system operations. Use that in non-unit tests.
 -type request_opts() :: #{
     timeout => integer() | infinity,
     crc32 => integer(),
-    unsigned_payload => boolean()
+    unsigned_payload => boolean(),
+    %% For list/3: list only keys after this one.
+    start_after => key()
 }.
 -type async_state() :: term().
 -type async_req() :: reference().
@@ -285,8 +288,17 @@ list(Prefix) ->
 -spec list(key(), list_continuation()) ->
     {ok, [key()], list_continuation()} | {error, any()}.
 list(Prefix, Continuation) when is_binary(Prefix) ->
+    list(Prefix, Continuation, #{}).
+
+-doc """
+List keys under Prefix, in key order. `start_after` lists only the keys after
+the given key. Pass the returned continuation to get the next page.
+""".
+-spec list(key(), list_continuation(), request_opts()) ->
+    {ok, [key()], list_continuation()} | {error, any()}.
+list(Prefix, Continuation, Opts) when is_binary(Prefix) andalso is_map(Opts) ->
     counters:add(counter(), ?C_LIST, 1),
-    (backend()):list(Prefix, Continuation, #{}).
+    (backend()):list(Prefix, Continuation, Opts).
 
 -doc #{equiv => check_bucket(#{})}.
 -spec check_bucket() -> ok | {error, no_such_bucket | access_denied | term()}.

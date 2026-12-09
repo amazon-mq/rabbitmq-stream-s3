@@ -960,21 +960,61 @@ group_magic(?MANIFEST_KIND_KILO_GROUP) ->
 group_magic(?MANIFEST_KIND_MEGA_GROUP) ->
     {<<?MANIFEST_MEGA_GROUP_MAGIC>>, ?MANIFEST_MEGA_GROUP_VERSION}.
 
+-type commit() :: #{
+    revision := rabbitmq_stream_s3_db:revision(),
+    ref := #manifest_ref{},
+    history := #manifest_history{} | undefined
+}.
+
+-doc """
+Upload the manifest as a new root and commit it in Khepri. The root records
+the root it replaces, `Manifest#manifest.ref`, and its revision, which is the
+next Khepri revision: a conditional put increments it by one, and the key
+must be known before the commit.
+
+`Reset` marks a root a reset installed. When old roots are kept, the root
+records the history of the kept roots and the previous root stays; otherwise
+the previous root is deleted.
+""".
 -spec do_commit(
-    stream_id(), #manifest{}, non_neg_integer(), term(), rabbitmq_stream_s3_db:revision()
+    stream_id(), #manifest{}, non_neg_integer(), term(), rabbitmq_stream_s3_db:revision(), boolean()
 ) ->
-    {ok, rabbitmq_stream_s3_db:revision()} | {error, term()}.
-do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision) ->
-    Uid = rabbitmq_stream_s3:uid(),
-    Data = rabbitmq_stream_s3_manifest:serialize_root(Manifest),
-    Ref = #manifest_ref{epoch = Epoch, uid = Uid},
+    {ok, commit()} | {error, term()}.
+do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision, Reset) ->
+    Revision = ExpectedRevision + 1,
+    Ref = #manifest_ref{revision = Revision, epoch = Epoch, uid = rabbitmq_stream_s3:uid()},
+    FirstEntry = rabbitmq_stream_s3_history:first_entry(Manifest),
+    History =
+        case rabbitmq_stream_s3_config:keep_manifest_history(Manifest#manifest.history) of
+            true ->
+                rabbitmq_stream_s3_history:on_commit(
+                    Manifest#manifest.history, FirstEntry, Ref, Reset
+                );
+            false ->
+                undefined
+        end,
+    Meta = #root_meta{
+        revision = Revision,
+        committed_at = erlang:system_time(millisecond),
+        parent = Manifest#manifest.ref,
+        reset = Reset,
+        first_entry = FirstEntry
+    },
+    Data = rabbitmq_stream_s3_manifest:serialize_root(Manifest#manifest{history = History}, Meta),
     Key = rabbitmq_stream_s3:manifest_key(StreamId, Ref),
     case rabbitmq_stream_s3_api:put(Key, Data) of
         ok ->
-            case commit_khepri(StreamId, Epoch, Reference, ExpectedRevision, Uid) of
-                {ok, OldRef, NewRevision} ->
-                    delete_old_manifest(StreamId, Ref, OldRef),
-                    {ok, NewRevision};
+            case commit_khepri(StreamId, Ref, Reference, ExpectedRevision) of
+                {ok, OldRef, Revision} ->
+                    case History of
+                        undefined -> delete_old_manifest(StreamId, OldRef);
+                        #manifest_history{} -> ok
+                    end,
+                    {ok, #{revision => Revision, ref => Ref, history => History}};
+                {ok, _OldRef, Other} ->
+                    %% The root's key holds the revision, so a reader resolving
+                    %% the committed revision would not find it.
+                    error({unexpected_revision, Revision, Other});
                 {error, _} = Err ->
                     Err
             end;
@@ -983,50 +1023,31 @@ do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision) ->
     end.
 
 -spec commit_khepri(
-    stream_id(),
-    non_neg_integer(),
-    term(),
-    rabbitmq_stream_s3_db:revision(),
-    rabbitmq_stream_s3:uid()
+    stream_id(), #manifest_ref{}, term(), rabbitmq_stream_s3_db:revision()
 ) ->
     {ok, #manifest_ref{} | undefined, rabbitmq_stream_s3_db:revision()}
     | {error, term()}.
-commit_khepri(_StreamId, _Epoch, undefined, ExpectedRevision, _Uid) ->
+commit_khepri(_StreamId, _Ref, undefined, ExpectedRevision) ->
     %% No Khepri reference (test mode). Synthesize a revision.
     {ok, undefined, ExpectedRevision + 1};
-commit_khepri(StreamId, Epoch, Reference, ExpectedRevision, Uid) ->
+commit_khepri(StreamId, #manifest_ref{epoch = Epoch, uid = Uid}, Reference, ExpectedRevision) ->
     case rabbitmq_stream_s3_db:put(StreamId, Reference, Epoch, ExpectedRevision, Uid) of
         {ok, {OldUid, OldEpoch}, NewRevision} ->
-            {ok, #manifest_ref{epoch = OldEpoch, uid = OldUid}, NewRevision};
+            {ok, #manifest_ref{revision = ExpectedRevision, epoch = OldEpoch, uid = OldUid},
+                NewRevision};
         {ok, undefined, NewRevision} ->
             {ok, undefined, NewRevision};
         {error, _} = Err ->
             Err
     end.
 
-delete_old_manifest(StreamId, NewRef, OldRef) ->
-    case stale_manifest_ref(NewRef, OldRef) of
-        {delete, Ref} ->
-            Key = rabbitmq_stream_s3:ref_key(StreamId, Ref),
-            rabbitmq_stream_s3_reaper:delete_objects(StreamId, [Key]);
-        skip ->
-            ok
-    end.
-
-%% The prior manifest ref to delete after a commit, or `skip` when nothing can be
-%% safely deleted. The uid is a fresh 32-bit random value per commit
-%% (rabbitmq_stream_s3:uid/0), so it can collide with the immediately-prior
-%% commit's uid at the same epoch. A colliding ref maps to the same S3 key as the
-%% manifest just written, so deleting "the old" object would delete the live
-%% committed manifest. Skip the delete in that case.
--spec stale_manifest_ref(#manifest_ref{}, #manifest_ref{} | undefined) ->
-    {delete, #manifest_ref{}} | skip.
-stale_manifest_ref(_NewRef, undefined) ->
-    skip;
-stale_manifest_ref(Ref, Ref) ->
-    skip;
-stale_manifest_ref(_NewRef, #manifest_ref{} = OldRef) ->
-    {delete, OldRef}.
+%% The previous root's key holds its revision, which is below the new root's,
+%% so it can never be the new root's key.
+delete_old_manifest(_StreamId, undefined) ->
+    ok;
+delete_old_manifest(StreamId, #manifest_ref{} = OldRef) ->
+    Key = rabbitmq_stream_s3:ref_key(StreamId, OldRef),
+    rabbitmq_stream_s3_reaper:delete_objects(StreamId, [Key]).
 
 %% ------------------------------------------------------------------
 %% Effect execution
@@ -1130,7 +1151,7 @@ execute_effect(
     Gen = rabbitmq_stream_s3_replica_reader_tasks:generation(Tasks0),
     {CommitPid, MonRef} = spawn_monitor(fun() ->
         logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_STREAM_S3}),
-        Result = do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision),
+        Result = do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision, false),
         Self ! {persist_result, Gen, Result}
     end),
     %% step(spawn_persist) snapshots the model's pending bytes into the persist
@@ -1417,9 +1438,13 @@ resolve_manifest_from_store(StreamId) ->
 %% without a real store.
 -spec classify_store_result(term(), stream_id()) -> {ok, #manifest{}} | {retry, term()}.
 classify_store_result({ok, #{uid := Uid, epoch := Epoch, revision := Rev}}, StreamId) ->
-    Ref = #manifest_ref{epoch = Epoch, uid = Uid},
+    Ref = #manifest_ref{revision = Rev, epoch = Epoch, uid = Uid},
     Key = rabbitmq_stream_s3:manifest_key(StreamId, Ref),
-    classify_object_result(rabbitmq_stream_s3_api:get(Key, #{}), Rev, Key);
+    case classify_object_result(rabbitmq_stream_s3_api:get(Key, #{}), Rev, Key) of
+        {ok, #manifest{revision = 0} = Manifest} -> {ok, Manifest};
+        {ok, #manifest{} = Manifest} -> {ok, Manifest#manifest{ref = Ref}};
+        Retry -> Retry
+    end;
 classify_store_result({error, not_found}, _StreamId) ->
     %% No metadata node: a genuinely new stream. Empty is correct.
     {ok, #manifest{}};
@@ -1678,12 +1703,18 @@ fence_and_start(
     LeaderEpochs,
     #state{cfg = #cfg{stream = StreamId, epoch = Epoch, reference = Reference}} = State0
 ) ->
+    %% The reconciled manifest replaces the committed one and keeps its history.
+    Manifest2 = Manifest1#manifest{ref = Old#manifest.ref, history = Old#manifest.history},
     Commit =
         case Old#manifest.revision of
             0 ->
-                {ok, 0};
+                {ok, #{revision => 0, ref => undefined, history => Manifest2#manifest.history}};
             Revision ->
-                case do_commit(StreamId, Manifest1, Epoch, Reference, Revision) of
+                case
+                    do_commit(
+                        StreamId, Manifest2, Epoch, Reference, Revision, Kind =:= timeline_reset
+                    )
+                of
                     {ok, _} = Ok ->
                         inc(State0, ?C_ROOTS_CREATED, 1),
                         Ok;
@@ -1692,8 +1723,10 @@ fence_and_start(
                 end
         end,
     case Commit of
-        {ok, NewRevision} ->
-            Manifest = Manifest1#manifest{revision = NewRevision},
+        {ok, #{revision := NewRevision, ref := NewRef, history := History}} ->
+            Manifest = Manifest2#manifest{
+                revision = NewRevision, ref = NewRef, history = History
+            },
             State1 = on_manifest_resolved(Manifest, State0),
             ok = sync_all_replicas(Manifest, State1),
             %% Objects are deleted once no cache this reader writes lists them.
@@ -2702,11 +2735,11 @@ kill_task_io(#state{task_io = Io} = State) ->
 %% Carry out the persist task model's decision: a deliver runs the matching core
 %% call, a drop ignores a stale result. PersistedBytes is the byte count the
 %% commit covered, for the cumulative bytes-persisted counter on success.
-apply_persist_decisions([{deliver, persist_complete, Revision}], PersistedBytes, State0) ->
+apply_persist_decisions([{deliver, persist_complete, Commit}], PersistedBytes, State0) ->
     State1 = clear_task_io(persist, State0),
     inc(State1, ?C_BYTES_PERSISTED, PersistedBytes),
     {Core, Effects} = rabbitmq_stream_s3_replica_reader_core:persist_complete(
-        Revision, State1#state.core
+        Commit, State1#state.core
     ),
     {noreply, derive_gauges(execute_effects(Effects, State1#state{core = Core}))};
 apply_persist_decisions([{deliver, persist_failed, Reason}], _PersistedBytes, State0) ->
@@ -2891,24 +2924,6 @@ on_remote_retention_deleted(Refs, StreamId, State) ->
 gauge_aggregations_name_gauges_test() ->
     Gauges = [Name || {Name, _, gauge, _} <- ?STREAM_COUNTERS],
     ?assertEqual([], maps:keys(?GAUGE_AGGREGATIONS) -- Gauges).
-
-%% A fresh-random uid can collide with the immediately-prior commit's uid at the
-%% same epoch, so the "old" manifest ref maps to the same S3 key as the manifest
-%% just written. Deleting it would delete the live committed manifest, so the
-%% colliding ref must be skipped; an absent or genuinely distinct ref behaves as
-%% before (skip / delete respectively).
-stale_manifest_ref_skips_self_collision_test() ->
-    Ref = #manifest_ref{epoch = 7, uid = 42},
-    ?assertEqual(skip, stale_manifest_ref(Ref, undefined)),
-    ?assertEqual(skip, stale_manifest_ref(Ref, Ref)),
-    ?assertEqual(
-        {delete, #manifest_ref{epoch = 7, uid = 41}},
-        stale_manifest_ref(Ref, #manifest_ref{epoch = 7, uid = 41})
-    ),
-    ?assertEqual(
-        {delete, #manifest_ref{epoch = 6, uid = 42}},
-        stale_manifest_ref(Ref, #manifest_ref{epoch = 6, uid = 42})
-    ).
 
 %% A transient metadata-store error must schedule a retry, not resolve empty.
 classify_store_result_transient_error_retries_test() ->

@@ -928,7 +928,7 @@ With `--formatter json`, the output is a JSON array of objects:
 ```json
 [
   {"stream_id": "...", "key": "rabbitmq/stream/.../00000000000000000042.abcd1234.fragment", "reason": "below_first_offset"},
-  {"stream_id": "...", "key": "rabbitmq/stream/.../metadata/root.1.deadbeef.manifest", "reason": "stale_epoch"},
+  {"stream_id": "...", "key": "rabbitmq/stream/.../metadata/root.00000000000000000041.1.deadbeef.manifest", "reason": "stale_epoch"},
   {"stream_id": "...", "key": "rabbitmq/stream/.../00000000000000000042.abcd1234.fragment", "reason": "no_anchor"}
 ]
 ```

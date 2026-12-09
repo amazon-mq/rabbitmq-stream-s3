@@ -27,7 +27,9 @@ fragments (via tree-branch-like "group" objects, for large enough streams).
     apply_edit/2,
     append_epochs/2,
     serialize_root/1,
+    serialize_root/2,
     parse_root/1,
+    parse_root_meta/1,
     is_well_formed/1,
     assert_well_formed/1,
     get_group_fun/1,
@@ -73,51 +75,182 @@ new_edit(#manifest{
         next_offset = NextOffset
     }.
 
--doc """
-Serialize a manifest root into the binary format stored in the remote tier.
-""".
+-doc #{equiv => serialize_root(Manifest, #root_meta{})}.
 -spec serialize_root(t()) -> binary().
-serialize_root(#manifest{
-    first_offset = FirstOffset,
-    next_offset = NextOffset,
-    first_timestamp = FirstTs,
-    first_last_timestamp = FirstLastTs,
-    total_size = TotalSize,
-    epochs = Epochs,
-    entries = Entries
-}) ->
-    NumEpochs = length(Epochs),
-    EpochsBin = <<?EPOCH_ENTRY(E, ChId) || {E, ChId} <- Epochs>>,
-    ?MANIFEST(
-        FirstOffset, NextOffset, FirstTs, FirstLastTs, TotalSize, NumEpochs, EpochsBin, Entries
-    ).
+serialize_root(Manifest) ->
+    serialize_root(Manifest, #root_meta{}).
 
 -doc """
-Parse a manifest root from its binary format. The revision is not part of the
-object and is left at its default.
-
-Roots of other versions are not supported. A version 1 root has no epoch
-history, and nothing could show which timeline its chunks are on.
+Serialize a manifest root into the binary format stored in the remote tier,
+with the root's own metadata. The manifest's revision and ref are not part of
+the object: the metadata records the root's revision and its parent.
 """.
--spec parse_root(binary()) -> t().
-parse_root(
-    ?MANIFEST(
-        FirstOffset, NextOffset, FirstTs, FirstLastTs, TotalSize, _NumEpochs, EpochsBin, Entries
-    )
-) ->
+-spec serialize_root(t(), #root_meta{}) -> binary().
+serialize_root(
     #manifest{
         first_offset = FirstOffset,
         next_offset = NextOffset,
         first_timestamp = FirstTs,
         first_last_timestamp = FirstLastTs,
         total_size = TotalSize,
+        epochs = Epochs,
+        history = History,
+        entries = Entries
+    },
+    #root_meta{
+        revision = Revision,
+        committed_at = CommittedAt,
+        parent = Parent,
+        reset = Reset,
+        first_entry = FirstEntry
+    }
+) ->
+    {ParentFlag, ParentBin} =
+        case Parent of
+            undefined -> {0, ref_bin(#manifest_ref{epoch = 0, uid = 0})};
+            #manifest_ref{} -> {?ROOT_FLAG_PARENT, ref_bin(Parent)}
+        end,
+    ResetFlag =
+        case Reset of
+            true -> ?ROOT_FLAG_RESET;
+            false -> 0
+        end,
+    {HistoryFlag, HistoryBin} =
+        case History of
+            undefined ->
+                {0, <<0:64, (ref_bin(#manifest_ref{epoch = 0, uid = 0}))/binary, 0:64, 0:32>>};
+            #manifest_history{
+                first = HFirst, oldest = Oldest, oldest_first = OldestFirst, resets = Resets
+            } ->
+                {?ROOT_FLAG_HISTORY, <<
+                    HFirst:64/unsigned,
+                    (ref_bin(Oldest))/binary,
+                    OldestFirst:64/unsigned,
+                    (length(Resets)):32/unsigned,
+                    <<<<F:64/unsigned, (ref_bin(R))/binary>> || {F, R} <- Resets>>/binary
+                >>}
+        end,
+    EpochsBin = <<?EPOCH_ENTRY(E, ChId) || {E, ChId} <- Epochs>>,
+    <<
+        ?MANIFEST_ROOT_MAGIC,
+        ?MANIFEST_ROOT_VERSION:32/unsigned,
+        FirstOffset:64/unsigned,
+        NextOffset:64/unsigned,
+        FirstTs:64/signed,
+        FirstLastTs:64/signed,
+        0:2/unsigned,
+        TotalSize:70/unsigned,
+        CommittedAt:64/signed,
+        Revision:64/unsigned,
+        (ParentFlag bor ResetFlag bor HistoryFlag):8/unsigned,
+        FirstEntry:64/unsigned,
+        ParentBin/binary,
+        HistoryBin/binary,
+        (length(Epochs)):32/unsigned,
+        EpochsBin/binary,
+        Entries/binary
+    >>.
+
+-spec ref_bin(#manifest_ref{}) -> <<_:160>>.
+ref_bin(#manifest_ref{revision = Revision, epoch = Epoch, uid = Uid}) ->
+    <<Revision:64/unsigned, Epoch:64/unsigned, Uid:32/unsigned>>.
+
+-doc """
+Parse a manifest root from its binary format. The revision and ref are not
+part of the object and are left at their defaults.
+
+Roots of other versions are not supported. A version 1 root has no epoch
+history, and nothing could show which timeline its chunks are on.
+""".
+-spec parse_root(binary()) -> t().
+parse_root(<<?MANIFEST_ROOT_MAGIC, ?MANIFEST_ROOT_VERSION:32/unsigned, _/binary>> = Data) ->
+    {
+        #manifest{} = Manifest,
+        _Meta,
+        <<NumEpochs:32/unsigned, EpochsBin:(NumEpochs * ?EPOCH_ENTRY_B)/binary, Entries/binary>>
+    } = parse_root_header(Data),
+    Manifest#manifest{
         epochs = [{E, ChId} || <<E:64/unsigned, ChId:64/unsigned>> <= EpochsBin],
         entries = Entries
     };
-parse_root(<<?MANIFEST_ROOT_MAGIC, Version:32/unsigned, _/binary>>) when
-    Version =/= ?MANIFEST_ROOT_VERSION
-->
+parse_root(<<?MANIFEST_ROOT_MAGIC, Version:32/unsigned, _/binary>>) ->
     error({unsupported_manifest_root_version, Version}).
+
+-doc """
+Parse a root's own metadata. `Data` may be a prefix of the object: the
+metadata and history come before the epoch history and the entries. Returns
+`incomplete` when the prefix ends inside them.
+""".
+-spec parse_root_meta(binary()) -> {ok, #root_meta{}, #manifest_history{} | undefined} | incomplete.
+parse_root_meta(<<?MANIFEST_ROOT_MAGIC, ?MANIFEST_ROOT_VERSION:32/unsigned, _/binary>> = Data) ->
+    try parse_root_header(Data) of
+        {#manifest{history = History}, Meta, _Rest} -> {ok, Meta, History}
+    catch
+        error:function_clause -> incomplete
+    end;
+parse_root_meta(<<?MANIFEST_ROOT_MAGIC, Version:32/unsigned, _/binary>>) ->
+    error({unsupported_manifest_root_version, Version}).
+
+parse_root_header(<<
+    ?MANIFEST_ROOT_MAGIC,
+    ?MANIFEST_ROOT_VERSION:32/unsigned,
+    FirstOffset:64/unsigned,
+    NextOffset:64/unsigned,
+    FirstTs:64/signed,
+    FirstLastTs:64/signed,
+    0:2/unsigned,
+    TotalSize:70/unsigned,
+    CommittedAt:64/signed,
+    Revision:64/unsigned,
+    Flags:8/unsigned,
+    FirstEntry:64/unsigned,
+    ParentBin:20/binary,
+    HFirst:64/unsigned,
+    OldestBin:20/binary,
+    OldestFirst:64/unsigned,
+    NumResets:32/unsigned,
+    ResetsBin:(NumResets * ?RESET_ENTRY_B)/binary,
+    Rest/binary
+>>) ->
+    Parent =
+        case Flags band ?ROOT_FLAG_PARENT of
+            0 -> undefined;
+            _ -> parse_ref(ParentBin)
+        end,
+    History =
+        case Flags band ?ROOT_FLAG_HISTORY of
+            0 ->
+                undefined;
+            _ ->
+                #manifest_history{
+                    first = HFirst,
+                    oldest = parse_ref(OldestBin),
+                    oldest_first = OldestFirst,
+                    resets = [
+                        {F, parse_ref(R)}
+                     || <<F:64/unsigned, R:20/binary>> <= ResetsBin
+                    ]
+                }
+        end,
+    Manifest = #manifest{
+        first_offset = FirstOffset,
+        next_offset = NextOffset,
+        first_timestamp = FirstTs,
+        first_last_timestamp = FirstLastTs,
+        total_size = TotalSize,
+        history = History
+    },
+    Meta = #root_meta{
+        revision = Revision,
+        committed_at = CommittedAt,
+        parent = Parent,
+        reset = Flags band ?ROOT_FLAG_RESET =/= 0,
+        first_entry = FirstEntry
+    },
+    {Manifest, Meta, Rest}.
+
+parse_ref(<<Revision:64/unsigned, Epoch:64/unsigned, Uid:32/unsigned>>) ->
+    #manifest_ref{revision = Revision, epoch = Epoch, uid = Uid}.
 
 -doc """
 Extend an epoch history with the epoch history of chunks that follow it, such
@@ -163,6 +296,7 @@ apply_edit(
         first_last_timestamp = FirstLastTs,
         next_offset = EditNextOffset,
         epochs = EditEpochs,
+        history = EditHistory,
         size = Size,
         entries = EditEntries,
         pos = Pos,
@@ -171,6 +305,7 @@ apply_edit(
     #manifest{
         next_offset = ManifestNextOffset,
         epochs = ManifestEpochs,
+        history = ManifestHistory,
         total_size = TotalSize0,
         entries = Entries0
     } = Manifest0
@@ -228,6 +363,11 @@ apply_edit(
             undefined -> ManifestEpochs;
             _ when is_list(EditEpochs) -> EditEpochs
         end,
+    History =
+        case EditHistory of
+            keep -> ManifestHistory;
+            _ -> EditHistory
+        end,
     TotalSize = TotalSize0 + Size,
     %% total_size is non-negative and serialised as a u70. A duplicate or
     %% mis-applied retention edit (whose size delta is negative) would drive it
@@ -241,6 +381,7 @@ apply_edit(
         next_offset = NextOffset,
         total_size = TotalSize,
         epochs = Epochs,
+        history = History,
         entries = Entries
     },
     %% Validate the post-state, not just the edit shape: a well-shaped but

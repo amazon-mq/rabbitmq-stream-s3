@@ -35,6 +35,8 @@ lives here. Callers use these functions instead of calling
     fragment_target_size/0,
     persist_threshold/0,
     persist_interval_ms/0,
+    manifest_history_grace_period_ms/0,
+    keep_manifest_history/1,
     rebalance_threshold/0,
     membership_reconciliation_enabled/0,
     membership_reconciliation_interval/0,
@@ -254,6 +256,23 @@ persist_threshold() ->
 -spec persist_interval_ms() -> non_neg_integer().
 persist_interval_ms() ->
     application:get_env(?APP, persist_interval_ms, 2000).
+
+%% How long old manifest roots are kept after the root that replaced them was
+%% committed, in milliseconds. Zero, the default, deletes the previous root at
+%% each commit.
+-spec manifest_history_grace_period_ms() -> non_neg_integer().
+manifest_history_grace_period_ms() ->
+    application:get_env(?APP, manifest_history_grace_period_ms, 0).
+
+%% Whether a commit keeps the previous root, given the history of the manifest
+%% being committed. A manifest that has a history keeps it after the grace
+%% period is set back to zero, until the root reaper has deleted the kept
+%% roots.
+-spec keep_manifest_history(#manifest_history{} | undefined) -> boolean().
+keep_manifest_history(undefined) ->
+    manifest_history_grace_period_ms() > 0;
+keep_manifest_history(#manifest_history{}) ->
+    true.
 
 %% Manifest-tree branching factor: the number of same-kind leading entries in
 %% the root that triggers factoring them out into a group of the next-higher
