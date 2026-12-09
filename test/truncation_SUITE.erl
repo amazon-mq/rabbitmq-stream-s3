@@ -103,7 +103,8 @@ malformed_index_returns_error(_Config) ->
 
 %% For any manifest tree and any cut, the new manifest holds exactly the
 %% original chunks up to the cut, byte for byte, its accounting matches its
-%% fragments, and the objects deleted are exactly the old objects at or above
+%% fragments, every entry's timestamps are those of what it holds, and the
+%% objects deleted are exactly the old objects at or above
 %% the first offset that the new manifest no longer references.
 truncation_keeps_exactly_the_prefix(_Config) ->
     rabbit_ct_proper_helpers:run_proper(fun prop_keeps_exactly_the_prefix/0, [], 500).
@@ -133,6 +134,7 @@ prop_keeps_exactly_the_prefix() ->
                     M#manifest.total_size =:=
                         lists:sum([S || #fragment_ref{size = S} <- Fragments]) andalso
                     M#manifest.first_last_timestamp =:= first_last_timestamp(Fragments, Store1) andalso
+                    timestamps_match(M#manifest.entries, Store1) andalso
                     M#manifest.epochs =:= epochs(Kept) andalso
                     lists:sort(Dels) =:= lists:sort(OldObjects -- NewObjects) andalso
                     lists:sort(Created) =:= lists:sort(NewObjects -- OldObjects)
@@ -386,6 +388,38 @@ epochs(Chunks) ->
             Chunks
         )
     ).
+
+%% Whether every entry's first and last timestamps are those of the chunks it
+%% holds: a fragment's from its index, a group's from its first and last child.
+timestamps_match(Entries, Store) ->
+    lists:all(
+        fun(Entry) -> entry_timestamps(Entry, Store) =/= mismatch end,
+        [E || <<E:?ENTRY_B/binary>> <= Entries]
+    ).
+
+entry_timestamps(?ENTRY(O, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid), Store) ->
+    Object = maps:get({fragment, O, Uid}, Store),
+    Start = ?SEGMENT_HEADER_B + Size,
+    Index = binary:part(Object, Start, byte_size(Object) - Start),
+    Ts = [T || <<_:64, T:64/signed, _:32>> <= Index],
+    case {hd(Ts), lists:last(Ts)} of
+        {FirstTs, LastTs} -> {FirstTs, LastTs};
+        _ -> mismatch
+    end;
+entry_timestamps(?ENTRY(O, FirstTs, LastTs, Kind, 0, Uid), Store) ->
+    Children = maps:get({group, O, Kind, Uid}, Store),
+    Spans = [entry_timestamps(C, Store) || <<C:?ENTRY_B/binary>> <= Children],
+    case lists:member(mismatch, Spans) of
+        false ->
+            {ChildFirst, _} = hd(Spans),
+            {_, ChildLast} = lists:last(Spans),
+            case {ChildFirst, ChildLast} of
+                {FirstTs, LastTs} -> {FirstTs, LastTs};
+                _ -> mismatch
+            end;
+        true ->
+            mismatch
+    end.
 
 chunk_ids(Manifest, Store) ->
     [Id || #{id := Id} <- fragment_chunks(fragments(Manifest, Store), Store)].
