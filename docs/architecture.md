@@ -83,8 +83,8 @@ rabbitmq_stream_s3_sup (one_for_one, intensity 3 / period 5)
 └── rabbitmq_stream_s3_gc_scheduler (worker, permanent)
       Periodic cross-stream garbage collection. On a timer (default 24h;
       off unless `gc_enabled`) triggers a bucket-wide sweep that reclaims
-      orphaned objects and stale tombstones, holding a non-blocking
-      cluster-wide lock so only one node sweeps at a time. Started last.
+      orphaned objects, holding a non-blocking cluster-wide lock so only
+      one node sweeps at a time. Started last.
 ```
 
 The supervisor init also performs one-time setup: creates the seshat counter group, initializes the API backend, sets the osiris hooks (`log_hooks` and `log_reader`), registers the Khepri deletion trigger, and creates the process registry ETS table.

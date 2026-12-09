@@ -21,7 +21,7 @@
 - `content-verification` - publish a bounded amount (below `max-length-bytes` so no retention fires), then have each `--replay-consumers` consumer independently replay `first()`..tail and verify per-consumer content with no gaps or duplicates; the reference implementation of the fan-out pattern (see README)
   - `--max-length-bytes` must exceed the peak un-uploaded backlog (issue #233)
 - `stream-deletion` - publish until S3 is populated, delete the stream, verify all S3 objects removed by Khepri trigger
-  - Found bug #196: one dangling fragment from in-flight upload consistently remains after deletion
+  - An upload that completes after the deletion sweep leaves one straggler that only a GC sweep reclaims, and GC is off by default, so on a default deployment the test fails after `DELETE_TIMEOUT` (#196)
 - `cleanup` - delete all streams, close connections, optionally clean S3 bucket
 
 ## Remaining test commands

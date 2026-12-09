@@ -339,8 +339,7 @@ gc_enabled() ->
     application:get_env(?APP, gc_enabled, false).
 
 %% Interval between automatic GC sweeps, in milliseconds. Defaults to 24 hours:
-%% stragglers and tombstones are not urgent, and each sweep is comparatively
-%% heavy.
+%% stragglers are not urgent, and each sweep is comparatively heavy.
 -spec gc_interval() -> non_neg_integer().
 gc_interval() ->
     application:get_env(?APP, gc_interval, 86_400_000).
