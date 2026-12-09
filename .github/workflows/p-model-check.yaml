@@ -31,6 +31,7 @@ jobs:
       gc_leading_group: ${{ steps.filter.outputs.gc_leading_group }}
       gc_reset_leading_group: ${{ steps.filter.outputs.gc_reset_leading_group }}
       gc_decision: ${{ steps.filter.outputs.gc_decision }}
+      gc_history: ${{ steps.filter.outputs.gc_history }}
       delete_stream_anchor: ${{ steps.filter.outputs.delete_stream_anchor }}
       read_resolution: ${{ steps.filter.outputs.read_resolution }}
       trimmed_segment: ${{ steps.filter.outputs.trimmed_segment }}
@@ -89,6 +90,8 @@ jobs:
           echo "$CHANGED" | grep -q '^p/timeline-reconciliation/' && echo "timeline_reconciliation=true" >> "$GITHUB_OUTPUT" || true
           echo "timeline_truncation=false" >> "$GITHUB_OUTPUT"
           echo "$CHANGED" | grep -q '^p/timeline-truncation/' && echo "timeline_truncation=true" >> "$GITHUB_OUTPUT" || true
+          echo "gc_history=false" >> "$GITHUB_OUTPUT"
+          echo "$CHANGED" | grep -q '^p/gc-history/' && echo "gc_history=true" >> "$GITHUB_OUTPUT" || true
           if echo "$CHANGED" | grep -q '^\.github/workflows/p-model-check\.yaml'; then
             echo "gc_reset=true" >> "$GITHUB_OUTPUT"
             echo "gc_reset_multinode=true" >> "$GITHUB_OUTPUT"
@@ -104,6 +107,7 @@ jobs:
             echo "manifest_replica_lifecycle=true" >> "$GITHUB_OUTPUT"
             echo "timeline_reconciliation=true" >> "$GITHUB_OUTPUT"
             echo "timeline_truncation=true" >> "$GITHUB_OUTPUT"
+            echo "gc_history=true" >> "$GITHUB_OUTPUT"
           fi
 
   gc-reset:
@@ -389,6 +393,65 @@ jobs:
           fi
           echo "Gate satisfied: PCT reaches the reset-after-snapshot live deletion."
           echo "::endgroup::"
+
+  gc-history:
+    needs: changes
+    if: needs.changes.outputs.gc_history == 'true' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install the P checker
+        run: |
+          dotnet tool install --global P --version 3.1.0 --configfile "$GITHUB_WORKSPACE/p/NuGet.config"
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Compile
+        run: |
+          cd p/gc-history
+          p compile
+      - name: Tests that must hold
+        run: |
+          cd p/gc-history
+          for tc in tcRebalanceWriterBound tcRebalanceExplore tcResetWriterBound \
+                    tcResetFreshHead tcResetExplore tcUncommittedWriterBound \
+                    tcDrainNoCommit tcDrainSameLiveFixedGrace; do
+            echo "::group::$tc (expect hold)"
+            p check -tc "$tc" -i 5000
+            echo "::endgroup::"
+          done
+          # PCT surfaces rare interleavings the random strategy misses.
+          for tc in tcRebalanceExplore tcResetExplore tcDrainNoCommit; do
+            echo "::group::$tc (PCT)"
+            p check -tc "$tc" --sch-pct 20 -i 8000
+            echo "::endgroup::"
+          done
+      - name: Validation gate (each part of the rule is load-bearing)
+        run: |
+          cd p/gc-history
+          check_gate() {
+            tc="$1"; expected="$2"
+            rm -rf PCheckerOutput/
+            echo "::group::$tc (expect $expected)"
+            if p check -tc "$tc" -i 5000; then
+              echo "ERROR: $tc passed; the model no longer finds the bug with this part removed."
+              exit 1
+            fi
+            if ! grep -rqF "$expected" PCheckerOutput/BugFinding/; then
+              echo "ERROR: $tc failed, but not with the expected counterexample: $expected"
+              exit 1
+            fi
+            echo "Gate satisfied: $tc fails as expected."
+            echo "::endgroup::"
+          }
+          check_gate tcRebalanceFloor 'History violated: deleted group (800, 9) of kept root 2'
+          check_gate tcResetOldestOnly 'violated: deleted group'
+          check_gate tcResetNoRecord 'History violated: deleted group (300, 5) of kept root 4'
+          check_gate tcResetSnapshotHead 'violated: deleted group'
+          check_gate tcUncommittedTwoRoots 'History violated: deleted group (800, 1) of kept root 2'
+          check_gate tcDrainSameLive 'Leaked: root'
+          check_gate tcDrainPersistedOldest 'Leaked: root'
 
   manifest-replica-lifecycle:
     needs: changes
