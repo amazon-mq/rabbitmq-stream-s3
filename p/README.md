@@ -42,7 +42,7 @@ A second, independent live-deletion guard in the GC seam: `classify_group` prote
 
 ### `gc-decision`
 
-The whole `rabbitmq_stream_s3_gc` reap decision in one state space: `build_lookup`, `classify`, and `still_dangling` composed, with all three classify reasons and the guards interacting rather than isolated. Re-proves each shipped guard load-bearing in the composed decision, and surfaces a gap the single-axis models miss: a reset that commits after the sweep snapshots, on a node whose cache has not applied the sync, reaps a live re-tier even with every shipped guard on. Models a proposed execute-time epoch re-validation that closes it. See [`gc-decision/README.md`](gc-decision/README.md).
+The whole `rabbitmq_stream_s3_gc` reap decision in one state space: `build_lookup`, `classify`, and `still_dangling` composed, with all three classify reasons and the guards interacting rather than isolated. Re-proves each guard load-bearing in the composed decision, including the one the single-axis models miss: a reset that commits after the sweep snapshots, on a node whose cache has not applied the sync, needs the committed epoch re-checked before each delete, with the epoch and the floor taken from one cache read. See [`gc-decision/README.md`](gc-decision/README.md).
 
 ### `gc-history`
 

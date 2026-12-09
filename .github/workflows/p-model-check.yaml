@@ -329,26 +329,28 @@ jobs:
           cd p/gc-decision
           for tc in tcGcBasicReclaim tcGcCrossNodeStaleGuarded tcGcCrossNodeSynced \
                     tcGcResetRereadHolds tcGcLeadingGroupHolds tcGcResetAfterSnapshotGuarded \
-                    tcGcExploreGuarded; do
+                    tcGcSyncBetweenReadsOneRead tcGcExploreGuarded; do
             echo "::group::$tc (expect hold)"
             p check -tc "$tc" -i 5000
             echo "::endgroup::"
           done
           # PCT surfaces rare interleavings the random strategy misses.
-          echo "::group::tcGcExploreGuarded (PCT)"
-          p check -tc tcGcExploreGuarded --sch-pct 20 -i 6000
-          echo "::endgroup::"
-      - name: Validation gate (each shipped guard is load-bearing)
+          for tc in tcGcSyncBetweenReadsOneRead tcGcExploreGuarded; do
+            echo "::group::$tc (PCT)"
+            p check -tc "$tc" --sch-pct 20 -i 6000
+            echo "::endgroup::"
+          done
+      - name: Validation gate (each guard is load-bearing)
         run: |
           cd p/gc-decision
-          # Each gate removes one shipped guard and must reproduce a live deletion
+          # Each gate removes one guard and must reproduce a live deletion
           # with the specific counterexample object, otherwise the guarded result
           # is not trustworthy.
           check_gate() {
-            tc="$1"; expected="$2"
+            tc="$1"; expected="$2"; shift 2
             rm -rf PCheckerOutput/
             echo "::group::$tc (expect $expected)"
-            if p check -tc "$tc" -i 2000; then
+            if p check -tc "$tc" -i 2000 "$@"; then
               echo "ERROR: $tc passed; the model no longer reaps live data with this guard removed."
               exit 1
             fi
@@ -362,37 +364,12 @@ jobs:
           check_gate tcGcCrossNodeStaleUnguarded 'INV#2 violated: GC deleted live object (kind=0, offset=850, uid=2, epoch=0)'
           check_gate tcGcNoReread 'INV#2 violated: GC deleted live object (kind=0, offset=80, uid=3, epoch=0)'
           check_gate tcGcNoLeadingReread 'INV#2 violated: GC deleted live object (kind=1, offset=80, uid=820, epoch=0)'
-      - name: Validation gate (the reset-after-snapshot gap, shipped guards only)
-        run: |
-          cd p/gc-decision
-          # With all three shipped guards on, a reset that commits after the sweep
-          # snapshots still reaps the live re-tier: the epoch gate was already
-          # sampled and still_dangling re-reads the same stale floor. The proposed
-          # GUARD D (tcGcResetAfterSnapshotGuarded above) closes it; these must fail.
-          rm -rf PCheckerOutput/
-          echo "::group::tcGcResetAfterSnapshotStale (expect the reset-after-snapshot counterexample)"
-          if p check -tc tcGcResetAfterSnapshotStale -i 2000; then
-            echo "ERROR: tcGcResetAfterSnapshotStale passed; the shipped-guard gap is no longer reproduced."
-            exit 1
-          fi
-          if ! grep -rqF 'INV#2 violated: GC deleted live object (kind=0, offset=80, uid=3, epoch=0)' PCheckerOutput/BugFinding/; then
-            echo "ERROR: the run failed, but not with the expected (offset=80, uid=3) counterexample."
-            exit 1
-          fi
-          echo "Gate satisfied: reset-after-snapshot reaps the live re-tier under shipped guards."
-          echo "::endgroup::"
-          rm -rf PCheckerOutput/
-          echo "::group::tcGcExploreShipped (PCT, expect the same gap)"
-          if p check -tc tcGcExploreShipped --sch-pct 20 -i 6000; then
-            echo "ERROR: tcGcExploreShipped passed; PCT no longer reaches the reset-after-snapshot gap."
-            exit 1
-          fi
-          if ! grep -rqF 'INV#2 violated: GC deleted live object' PCheckerOutput/BugFinding/; then
-            echo "ERROR: tcGcExploreShipped failed, but not via the INV#2 dangling reference."
-            exit 1
-          fi
-          echo "Gate satisfied: PCT reaches the reset-after-snapshot live deletion."
-          echo "::endgroup::"
+          # GUARD D: without it, a reset that commits after the sweep snapshots
+          # reaps the live re-tier, and with the floor and the epoch taken from
+          # two cache reads, a sync between the reads does the same.
+          check_gate tcGcResetAfterSnapshotStale 'INV#2 violated: GC deleted live object (kind=0, offset=80, uid=3, epoch=0)'
+          check_gate tcGcSyncBetweenReadsSplit 'INV#2 violated: GC deleted live object (kind=0, offset=80, uid=3, epoch=0)'
+          check_gate tcGcExploreNoRecheck 'INV#2 violated: GC deleted live object' --sch-pct 20
 
   gc-history:
     needs: changes
