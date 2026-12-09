@@ -286,7 +286,11 @@ returned by the functional core module.
     %% S3 DELETE until the manifest persist that records their removal
     %% completes. This eliminates the race where a reader sees a stale
     %% manifest pointing to already-deleted objects (issue #166).
-    deferred_deletions = [] :: [#fragment_ref{} | #group_ref{}],
+    %% The objects each retention edit removed, waiting for a commit that
+    %% includes the edit.
+    deferred_deletions = [] :: [{#edit{}, [#fragment_ref{} | #group_ref{}]}],
+    %% The deferred deletions whose edits the in-flight persist includes.
+    persist_deletions = [] :: [{#edit{}, [#fragment_ref{} | #group_ref{}]}],
     %% await_offset callers that arrived before the manifest was reconciled,
     %% while there is no core to wait on. They are handed to the core once it
     %% exists.
@@ -1297,9 +1301,20 @@ execute_effect(
     {Tasks, []} = rabbitmq_stream_s3_replica_reader_tasks:step({spawn_group, Kind}, Tasks0),
     State0#state{tasks = Tasks, task_io = Io#{group => #{mon => MonRef}}};
 execute_effect(
-    {start_persist, Manifest, Epoch, Reference, ExpectedRevision, _Edits},
-    #state{cfg = #cfg{stream = StreamId}, core = Core, tasks = Tasks0, task_io = Io} = State
+    {start_persist, Manifest, Epoch, Reference, ExpectedRevision, Edits},
+    #state{
+        cfg = #cfg{stream = StreamId},
+        core = Core,
+        tasks = Tasks0,
+        task_io = Io,
+        deferred_deletions = Deferred
+    } = State0
 ) ->
+    %% The persist's manifest can predate a retention edit deferred earlier in
+    %% the same batch of effects, so what it covers is decided by its edits.
+    State = State0#state{
+        persist_deletions = [B || {Edit, _Refs} = B <- Deferred, lists:member(Edit, Edits)]
+    },
     Self = self(),
     %% The result is tagged with the generation the task was spawned in so a
     %% result that outlives a recovery is correlated to the right incarnation by
@@ -1496,7 +1511,7 @@ on_remote_retention(Edit, Refs, StreamId, Core0, State) ->
     %% Defer deletion until the persist that includes this retention edit
     %% completes. Deleting now would leave a window where the manifest cache
     %% still lists these objects but S3 has already removed them (issue #166).
-    Deferred = Refs ++ State#state.deferred_deletions,
+    Deferred = [{Edit, Refs} | State#state.deferred_deletions],
     {Core, Effects} = rabbitmq_stream_s3_replica_reader_core:retention_complete(Edit, Core0),
     execute_effects(Effects, State#state{core = Core, deferred_deletions = Deferred}).
 
@@ -2727,32 +2742,32 @@ on_persist_completed(#manifest{} = Manifest, State) ->
     %% persist slot when this persist completed; the cumulative bytes-persisted
     %% counter is bumped in apply_persist_decisions where the snapshot is known.
     update_manifest_gauges(Manifest, State),
-    %% Persist succeeded. Now safe to delete objects that retention removed
-    %% from the manifest. The manifest cache is updated, so readers will no
-    %% longer reference these objects.
-    %%
-    %% Flushing all deferred deletions is intentional even when some refs
-    %% belong to retention edits that arrived after this persist's snapshot
-    %% and are still queued in `edits_since_persist`. Those objects are
-    %% deleted from S3 here, but the persisted manifest does not reflect
-    %% their removal until persist N+1 lands. If we crash in this window,
-    %% on restart the persisted manifest will list fragments whose S3
-    %% objects are gone. Readers hitting those fragments get 404s, which
-    %% `rabbitmq_stream_s3_remote_reader` handles by refreshing the
-    %% iterator past the missing offset. End-state is consistent: the
-    %% next retention pass will re-emit the edit and a subsequent persist
-    %% will reconcile the manifest.
-    flush_deferred_deletions(State),
-    State#state{deferred_deletions = []}.
+    %% Persist succeeded. The objects retention removed are deleted once a
+    %% committed manifest no longer references them: those of the retention
+    %% edits this persist includes. Refs from retention edits that
+    %% arrived during the persist are still referenced and wait for the next
+    %% one: deleting them now would leave the committed manifest, and every
+    %% reader of it, pointing at objects that are gone. A recovery drops both
+    %% lists, and orphan GC reclaims what they held.
+    flush_deferred_deletions(State).
 
-flush_deferred_deletions(#state{deferred_deletions = []}) ->
-    ok;
-flush_deferred_deletions(#state{
-    deferred_deletions = Refs0, cfg = #cfg{stream = StreamId}, core = Core
-}) ->
-    Refs = deletable_now(Refs0, rabbitmq_stream_s3_replica_reader_core:manifest(Core)),
+flush_deferred_deletions(#state{persist_deletions = []} = State) ->
+    State;
+flush_deferred_deletions(
+    #state{
+        deferred_deletions = Deferred,
+        persist_deletions = Covered,
+        cfg = #cfg{stream = StreamId},
+        core = Core
+    } = State
+) ->
+    Refs = deletable_now(
+        lists:append([R || {_Edit, R} <- Covered]),
+        rabbitmq_stream_s3_replica_reader_core:manifest(Core)
+    ),
     Keys = [rabbitmq_stream_s3:ref_key(StreamId, Ref) || Ref <- Refs],
-    rabbitmq_stream_s3_reaper:delete_objects(StreamId, Keys).
+    ok = rabbitmq_stream_s3_reaper:delete_objects(StreamId, Keys),
+    State#state{deferred_deletions = Deferred -- Covered, persist_deletions = []}.
 
 update_manifest_gauges(
     #manifest{
@@ -2837,6 +2852,7 @@ reset_for_recovery(
         transfer_timers = #{},
         persist_timer = undefined,
         deferred_deletions = [],
+        persist_deletions = [],
         stalled_transfers = #{}
     }).
 
@@ -2922,7 +2938,8 @@ apply_persist_decisions([{deliver, persist_complete, Commit}], PersistedBytes, S
     ),
     {noreply, derive_gauges(execute_effects(Effects, State1#state{core = Core}))};
 apply_persist_decisions([{deliver, persist_failed, Reason}], _PersistedBytes, State0) ->
-    State1 = clear_task_io(persist, State0),
+    %% Nothing was committed: the deferred deletions wait for the next persist.
+    State1 = clear_task_io(persist, State0#state{persist_deletions = []}),
     State2 = on_persist_failed(Reason, State1),
     %% persist_failed/2 can return a stop effect, so route through maybe_stop/1.
     {Core, Effects} = rabbitmq_stream_s3_replica_reader_core:persist_failed(
