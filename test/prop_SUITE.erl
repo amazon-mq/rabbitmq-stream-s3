@@ -84,9 +84,8 @@ all() ->
         gc_still_dangling_respects_live_manifest,
         gc_still_dangling_pending_row_never_deletes,
         gc_stream_lookup_epoch_gate,
-        gc_fresh_enough_fails_closed,
+        gc_still_dangling_fails_closed,
         gc_anchor_decision_fails_closed,
-        gc_cache_epoch_gate,
         gc_epoch_permits_sweep,
         %% Tier resolution (INV#4)
         tier_routing_empty_local_never_routes_to_offset,
@@ -2978,29 +2977,25 @@ gc_uid() -> integer(1, 16#FFFFFFFF).
 %% vary without adding another generator dimension.
 gc_uid_of(O) -> 1 + (O rem 16#FFFFFFFF).
 
-%% Execute-time re-validation (still_dangling/1), guards B and C: an offset-based
-%% finding is deletable iff it is still below the *live* floor and, for a group,
-%% is not the live referenced leading group. This is the reset re-read: a
-%% re-tiered fragment at or above the live floor is protected, a genuine orphan
-%% below it is reclaimed, and the live leading group straddling the floor is
-%% protected while a stale object at the same offset (different UID) is reaped.
+%% Execute-time re-validation (still_dangling/1), guards B and C: with the cache
+%% at the committed epoch, an offset-based finding is deletable iff it is still
+%% below the *live* floor and, for a group, is not the live referenced leading
+%% group. This is the reset re-read: a re-tiered fragment at or above the live
+%% floor is protected, a genuine orphan below it is reclaimed, and the live
+%% leading group straddling the floor is protected while a stale object at the
+%% same offset (different UID) is reaped.
 gc_still_dangling_respects_live_manifest(_Config) ->
-    {ok, Pid} = rabbitmq_stream_s3_manifest_replica:start_link(),
-    unlink(Pid),
-    try
-        rabbit_ct_proper_helpers:run_proper(
-            fun prop_gc_still_dangling_respects_live_manifest/0, [], 300
-        )
-    after
-        gen_server:stop(Pid)
-    end.
+    rabbit_ct_proper_helpers:run_proper(
+        fun prop_gc_still_dangling_respects_live_manifest/0, [], 300
+    ).
 
 prop_gc_still_dangling_respects_live_manifest() ->
     ?FORALL(
-        {LiveFloor, LeadingUid, DataOffs, GroupOffs},
+        {LiveFloor, LeadingUid, Epoch, DataOffs, GroupOffs},
         {
             integer(2, 100000),
             gc_uid(),
+            integer(0, 10),
             non_empty(list(non_neg_integer())),
             list(non_neg_integer())
         },
@@ -3008,27 +3003,26 @@ prop_gc_still_dangling_respects_live_manifest() ->
             StreamId = <<"gc-still-dangling-prop-stream">>,
             LeadingOffset = 0,
             %% A live manifest whose leading group straddles the floor.
-            ok = rabbitmq_stream_s3_manifest_replica:put_manifest(
-                StreamId,
+            Cache = {
                 #manifest{
                     first_offset = LiveFloor,
                     next_offset = LiveFloor + 1,
                     entries = ?ENTRY(
                         LeadingOffset, 0, 0, ?MANIFEST_KIND_GROUP, 0, LeadingUid
                     )
-                }
-            ),
+                },
+                Epoch
+            },
+            Dangling = fun(Key) -> gc_still_dangling(StreamId, Key, Epoch, Cache) end,
             LeadingKey = gc_group_key(StreamId, LeadingOffset, LeadingUid),
             %% The live leading group is below the floor but referenced: keep it.
-            LeadingChecks = [
-                not gc_still_dangling(StreamId, LeadingKey)
-            ],
+            LeadingChecks = [not Dangling(LeadingKey)],
             %% A data fragment is deletable iff it is below the live floor.
             DataChecks = [
                 begin
                     Offset = O rem (LiveFloor * 2),
                     Key = rabbitmq_stream_s3:fragment_key(StreamId, Offset, gc_uid_of(O)),
-                    gc_still_dangling(StreamId, Key) =:= (Offset < LiveFloor)
+                    Dangling(Key) =:= (Offset < LiveFloor)
                 end
              || O <- DataOffs
             ],
@@ -3041,17 +3035,16 @@ prop_gc_still_dangling_respects_live_manifest() ->
                         StreamId, LeadingOffset, gc_other_uid(LeadingUid)
                     ),
                     Retier = gc_group_key(StreamId, LiveFloor + (O rem 1000), gc_uid_of(O)),
-                    gc_still_dangling(StreamId, StaleAtLeading) andalso
-                        not gc_still_dangling(StreamId, Retier)
+                    Dangling(StaleAtLeading) andalso not Dangling(Retier)
                 end
              || O <- GroupOffs
             ],
             %% Epoch-based findings are never re-checked (epoch is monotonic).
             EpochChecks = [
-                gc_still_dangling_finding(#{
+                rabbitmq_stream_s3_gc:still_dangling(#{
                     stream_id => StreamId, key => <<"any">>, reason => stale_epoch
                 }),
-                gc_still_dangling_finding(#{
+                rabbitmq_stream_s3_gc:still_dangling(#{
                     stream_id => StreamId, key => <<"any">>, reason => no_anchor
                 })
             ],
@@ -3063,8 +3056,9 @@ prop_gc_still_dangling_respects_live_manifest() ->
     ).
 
 %% A pending row (attached but not yet resolved) is not a live manifest to
-%% compare against: still_dangling must never treat any offset or group as
-%% deletable while a stream's row is in that state.
+%% compare against: the cache read reports no manifest, so still_dangling must
+%% never treat any offset or group as deletable while a stream's row is in that
+%% state.
 gc_still_dangling_pending_row_never_deletes(_Config) ->
     {ok, Pid} = rabbitmq_stream_s3_manifest_replica:start_link(),
     unlink(Pid),
@@ -3078,58 +3072,29 @@ gc_still_dangling_pending_row_never_deletes(_Config) ->
 
 prop_gc_still_dangling_pending_row_never_deletes() ->
     ?FORALL(
-        {Offset, Uid},
-        {non_neg_integer(), gc_uid()},
+        {Offset, Uid, Epoch},
+        {non_neg_integer(), gc_uid(), integer(0, 10)},
         begin
             StreamId = <<"gc-still-dangling-pending-prop-stream">>,
             ok = rabbitmq_stream_s3_manifest_replica:mark_pending(StreamId),
+            Cache = rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
             DataKey = rabbitmq_stream_s3:fragment_key(StreamId, Offset, Uid),
             GroupKey = gc_group_key(StreamId, Offset, Uid),
-            not gc_still_dangling(StreamId, DataKey) andalso
-                not gc_still_dangling(StreamId, GroupKey)
+            not gc_still_dangling(StreamId, DataKey, Epoch, Cache) andalso
+                not gc_still_dangling(StreamId, GroupKey, Epoch, Cache)
         end
     ).
 
-gc_still_dangling(StreamId, Key) ->
-    gc_still_dangling_finding(#{
-        stream_id => StreamId, key => Key, reason => below_first_offset
-    }).
-
-gc_still_dangling_finding(Finding) ->
-    rabbitmq_stream_s3_gc:still_dangling(Finding).
+gc_still_dangling(StreamId, Key, CommittedEpoch, Cache) ->
+    rabbitmq_stream_s3_gc:still_dangling_decision(
+        #{stream_id => StreamId, key => Key, reason => below_first_offset},
+        {ok, #{epoch => CommittedEpoch}},
+        Cache
+    ).
 
 %% A UID distinct from the given one, staying in range.
 gc_other_uid(Uid) when Uid =:= 16#FFFFFFFF -> 1;
 gc_other_uid(Uid) -> Uid + 1.
-
-%% Guards A and D (cache-epoch gate): an offset-based delete is permitted only
-%% when the local manifest cache holds a manifest at exactly the committed epoch.
-%% A cache behind the committed epoch (the reset-after-snapshot window), a legacy
-%% entry with no epoch, or no manifest at all must all fail closed.
-gc_cache_epoch_gate(_Config) ->
-    rabbit_ct_proper_helpers:run_proper(fun prop_gc_cache_epoch_gate/0, [], 500).
-
-prop_gc_cache_epoch_gate() ->
-    ?FORALL(
-        {CacheResult, Committed},
-        {
-            oneof([
-                {#manifest{}, integer(0, 1000)},
-                {#manifest{}, undefined},
-                undefined
-            ]),
-            integer(0, 1000)
-        },
-        begin
-            Result = rabbitmq_stream_s3_gc:cache_at_committed_epoch(CacheResult, Committed),
-            Expected =
-                case CacheResult of
-                    {#manifest{}, Committed} -> true;
-                    _ -> false
-                end,
-            Result =:= Expected
-        end
-    ).
 
 %% The reset-path epoch fence: with a pinned writer epoch the sweep is permitted
 %% only when the committed epoch equals it (a deposed or not-yet-committed writer
@@ -3215,28 +3180,31 @@ gc_expected_from_cache(_CommittedEpoch, {#manifest{}, _CacheEpoch}, _AllowEmpty)
     skip.
 
 %% Guard D (the execute-time freshness re-check) as a pure function of the read
-%% results: an offset-based delete is permitted only when the quorum read succeeds
-%% and the cache is at the committed epoch. A quorum failure or a lagging cache
-%% both fail closed.
-gc_fresh_enough_fails_closed(_Config) ->
-    rabbit_ct_proper_helpers:run_proper(fun prop_gc_fresh_enough_fails_closed/0, [], 500).
+%% results: an offset-based delete is permitted only when the quorum read
+%% succeeds, the single cache read that follows it is at the committed epoch,
+%% and the object is below that read's floor. A quorum failure, a lagging cache,
+%% a cache with no recorded epoch and a missing manifest all fail closed.
+gc_still_dangling_fails_closed(_Config) ->
+    rabbit_ct_proper_helpers:run_proper(fun prop_gc_still_dangling_fails_closed/0, [], 500).
 
-prop_gc_fresh_enough_fails_closed() ->
+prop_gc_still_dangling_fails_closed() ->
     ?FORALL(
-        {Consistent, Cache},
-        {gc_consistent(), gc_cache()},
+        {Consistent, Cache, Offset},
+        {gc_consistent(), gc_cache(), integer(0, 200000)},
         begin
             StreamId = <<"gc-fresh-prop-stream">>,
-            Result = rabbitmq_stream_s3_gc:fresh_enough_decision(StreamId, Consistent, Cache),
+            Finding = #{
+                stream_id => StreamId,
+                key => rabbitmq_stream_s3:fragment_key(StreamId, Offset, 1),
+                reason => below_first_offset
+            },
+            Result = rabbitmq_stream_s3_gc:still_dangling_decision(Finding, Consistent, Cache),
             Expected =
-                case Consistent of
-                    {error, _} ->
-                        false;
-                    {ok, #{epoch := CommittedEpoch}} ->
-                        case Cache of
-                            {#manifest{}, CommittedEpoch} -> true;
-                            _ -> false
-                        end
+                case {Consistent, Cache} of
+                    {{ok, #{epoch := E}}, {#manifest{first_offset = FirstOffset}, E}} ->
+                        Offset < FirstOffset;
+                    _ ->
+                        false
                 end,
             Result =:= Expected
         end
