@@ -11,9 +11,9 @@
    monitors: it is a possibly-stale view, not the source of truth.
 
    get_manifest_and_epoch (eMRGetFull) returns the view WITH its epoch, the read
-   build_lookup uses for the epoch gate. get_manifest (eMRGetLive) is the read
-   still_dangling re-uses; the real function drops the epoch, so callers there
-   must not depend on the returned epoch field. */
+   build_lookup and still_dangling use. get_manifest (eMRGetLive) drops the
+   epoch, so callers must not depend on the returned epoch field; only the
+   NO_RECHECK and SPLIT_READS variants of still_dangling use it. */
 machine ManifestReplica {
   var view: ManifestView;
 

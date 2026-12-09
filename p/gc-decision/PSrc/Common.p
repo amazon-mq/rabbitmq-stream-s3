@@ -6,7 +6,7 @@
    ../gc-reset-leading-group (the leading-group carve-out, snapshot and live).
    Each collapses the other axes into a constant. This model composes the WHOLE
    rabbitmq_stream_s3_gc decision into one state space so the guards can interact:
-   all three classify reasons and all three guards, two stores with independent
+   all three classify reasons and all four guards, two stores with independent
    freshness, and a sweep a reset can interleave into.
 
    The pipeline mirrors the code exactly:
@@ -30,7 +30,10 @@
         candidate re-reads the LIVE cache: GUARD B (re-read) compares the offset
         to the live floor rather than the snapshot floor; GUARD C (live carve-out)
         re-derives the leading group from the live manifest rather than the
-        snapshot. Either re-read returning undefined keeps the object.
+        snapshot. Either re-read returning undefined keeps the object. GUARD D
+        (freshness re-check) quorum-reads the committed epoch and keeps the object
+        unless the cache is at that epoch. The code takes the epoch, floor and
+        carve-out from one cache read after the quorum read (ONE_READ).
 
    The committed manifest truth is carried only by the authoritative
    eObjectReferenced / eObjectUnreferenced announcements (as in ../gc-reset-multinode):
@@ -43,6 +46,16 @@
    at the same offset are distinct objects. */
 enum ObjKind { DATA, GROUP, MANIFEST }
 type Obj = (kind: ObjKind, offset: int, uid: int, epoch: int);
+
+/* How still_dangling re-checks freshness (GUARD D) for an offset-based candidate:
+     - NO_RECHECK:  no re-check; the floor comes from one live cache read
+     - SPLIT_READS: the floor and carve-out come from a first cache read, then a
+                    quorum read of the committed epoch, then a second cache read
+                    whose epoch is compared. A sync that lands between the two
+                    cache reads pairs a stale-high floor with the current epoch
+     - ONE_READ:    a quorum read of the committed epoch, then one cache read that
+                    supplies the epoch, floor and carve-out (the code) */
+enum Recheck { NO_RECHECK, SPLIT_READS, ONE_READ }
 
 /* Why classify/2 flagged an object. */
 enum Reason { BELOW_FLOOR, STALE_EPOCH }
@@ -69,8 +82,8 @@ event eMRSync: (from: machine, view: ManifestView);
 /* get_manifest_and_epoch: the epoch-aware read build_lookup uses (GUARD A). */
 event eMRGetFull: (from: machine);
 event eMRFullResult: ManifestView;
-/* get_manifest: the live read still_dangling re-uses. The real read drops the
-   epoch; this model ignores the epoch field of the result there. */
+/* get_manifest: a live read that drops the epoch; the model ignores the epoch
+   field of the result. Used by the NO_RECHECK and SPLIT_READS variants. */
 event eMRGetLive: (from: machine);
 event eMRLiveResult: ManifestView;
 

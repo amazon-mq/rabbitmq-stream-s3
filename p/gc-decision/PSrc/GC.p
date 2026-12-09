@@ -25,22 +25,21 @@
                     group below the live floor is deleted by the stale snapshot
                     carve-out.
 
-     - epochRecheck (GUARD D, still_dangling): PROPOSED, not shipped. Re-read the
-                    committed epoch and the cache epoch at execute time and fail
-                    closed when they differ. GUARD A samples the committed epoch
-                    once, in build_lookup; still_dangling re-reads only the floor
-                    (get_manifest drops the epoch). A reset that commits AFTER the
-                    snapshot, on a node whose cache has not applied the sync,
-                    therefore passes the (already-sampled) epoch gate and the live
-                    re-read sees the same stale-high floor. GUARD D closes that by
-                    re-validating freshness at the point of deletion; it requires
-                    still_dangling to use the epoch-aware read (get_manifest_and_epoch)
-                    plus a fresh get_consistent. */
+     - recheck      (GUARD D, still_dangling): re-read the committed epoch at
+                    execute time and fail closed unless the cache is at it. GUARD A
+                    samples the committed epoch once, in build_lookup, so a reset
+                    that commits AFTER the snapshot, on a node whose cache has not
+                    applied the sync, passes the epoch gate, and the live re-read
+                    sees the same stale-high floor. ONE_READ is the code
+                    (fresh quorum read, then one get_manifest_and_epoch read that
+                    supplies the epoch, floor and carve-out). SPLIT_READS takes the
+                    floor and the epoch from two cache reads and is unsafe: the sync
+                    can land between them. */
 machine GC {
   var epochGate: bool;
   var reread: bool;
   var leadingReread: bool;
-  var epochRecheck: bool;
+  var recheck: Recheck;
   var db: machine;
   var cache: machine;
   var s3: machine;
@@ -53,12 +52,12 @@ machine GC {
   var candidates: seq[Candidate];
 
   start state Idle {
-    entry (init: (epochGate: bool, reread: bool, leadingReread: bool, epochRecheck: bool,
+    entry (init: (epochGate: bool, reread: bool, leadingReread: bool, recheck: Recheck,
                   db: machine, cache: machine, s3: machine, driver: machine)) {
       epochGate = init.epochGate;
       reread = init.reread;
       leadingReread = init.leadingReread;
-      epochRecheck = init.epochRecheck;
+      recheck = init.recheck;
       db = init.db;
       cache = init.cache;
       s3 = init.s3;
@@ -145,6 +144,7 @@ machine GC {
      read with no usable manifest keeps the object (a later sweep reclaims it). */
   fun stillDangling(c: Candidate): bool {
     var live: ManifestView;
+    var second: ManifestView;
     var committedNow: int;
     var effFloor: int;
     var leadOff: int;
@@ -156,21 +156,32 @@ machine GC {
       return true;
     }
 
-    send cache, eMRGetLive, (from = this,);
-    receive { case eMRLiveResult: (x: ManifestView) { live = x; } }
-    if (!live.present) {
-      return false;
-    }
-
-    /* GUARD D (proposed): re-validate the committed epoch against the cache epoch
-       at execute time. A reset committed after the snapshot leaves the cache
-       behind the committed epoch; fail closed rather than delete against a floor
-       that predates it. */
-    if (epochRecheck) {
+    if (recheck == ONE_READ) {
+      /* GUARD D as the code does it: the quorum read first, then one cache read
+         that supplies the epoch, floor and carve-out. */
       send db, eGetConsistent, (from = this,);
       receive { case eEpochResult: (r: (ok: bool, epoch: int)) { committedNow = r.epoch; } }
-      if (live.epoch != committedNow) {
+      send cache, eMRGetFull, (from = this,);
+      receive { case eMRFullResult: (x: ManifestView) { live = x; } }
+      if (!live.present || live.epoch != committedNow) {
         return false;
+      }
+    } else {
+      send cache, eMRGetLive, (from = this,);
+      receive { case eMRLiveResult: (x: ManifestView) { live = x; } }
+      if (!live.present) {
+        return false;
+      }
+      if (recheck == SPLIT_READS) {
+        /* GUARD D with the floor already read: the epoch comes from a second
+           cache read after the quorum read. */
+        send db, eGetConsistent, (from = this,);
+        receive { case eEpochResult: (r: (ok: bool, epoch: int)) { committedNow = r.epoch; } }
+        send cache, eMRGetFull, (from = this,);
+        receive { case eMRFullResult: (x: ManifestView) { second = x; } }
+        if (!second.present || second.epoch != committedNow) {
+          return false;
+        }
       }
     }
 

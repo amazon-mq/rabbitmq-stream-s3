@@ -19,25 +19,28 @@ the manifest from the local log floor after a timeline change and can *lower*
 first_offset, re-tiering live fragments (with fresh UIDs) at offsets below a
 floor a concurrent sweep already snapshotted. Three guards keep the sweep safe:
 
-  1. Each candidate deletion is re-validated against the live first_offset
-     immediately before the object is deleted (see still_dangling/1) and skipped
-     if the floor has dropped to at or below its offset. The reset lowers the
-     cached floor before it re-uploads, so a re-tiered fragment is always at or
-     above the live floor by the time it exists.
-  2. The cross-stream sweep gates on a single strongly-consistent wildcard read of
+  1. The cross-stream sweep gates on a single strongly-consistent wildcard read of
      every stream's committed metadata (db:list_consistent/0, in run/1), and the
      single-stream path on a per-stream consistent read, so a partitioned or
      deposed node that cannot reach a quorum fails closed rather than deleting on a
-     stale local view.
-  3. That metadata read (the single wildcard quorum read in run/1) is sampled
-     once, up front. A reset that commits after the snapshot, on a node whose
-     manifest cache has not yet applied the sync, leaves still_dangling/1
-     re-reading a stale-high floor while the committed epoch has moved on, so
-     guards 1 and 2 both pass. Each offset-based deletion is therefore
-     re-validated once more at the point of deletion (see
-     `fresh_enough_to_delete/2`): a fresh quorum read of the committed epoch is
-     compared against the cached epoch, and the delete is skipped when they
-     differ. A orphan skipped here is reclaimed by a later sweep.
+     stale local view. A stream is swept only when its cached manifest is at the
+     committed epoch.
+  2. Each offset-based deletion is re-validated immediately before the object is
+     deleted (see still_dangling/1). A fresh quorum read of the committed epoch is
+     followed by one read of the local manifest cache, and the delete goes ahead
+     only when that read is at the committed epoch and the object is still below
+     its floor. The first guard is sampled once, up front, so this catches a reset
+     that commits after the snapshot: on a node that has not applied it, the cache
+     is behind the committed epoch. The reset lowers the cached floor before it
+     re-uploads, so on a node that has applied it, a re-tiered fragment is at or
+     above the live floor by the time it exists. The epoch and the floor come from
+     the same cache read, because the reset's sync could otherwise land between
+     two reads and pair a stale-high floor with the current epoch.
+  3. A group finding also re-derives the leading-group carve-out from that same
+     cache read, because a reset followed by forward retention can install a new
+     leading group below the live floor that the sweep's snapshot does not know.
+
+A finding skipped by any guard is reclaimed by a later sweep.
 
 For a stream that is in the committed lookup, objects are classified against its
 first_offset and epoch as above. For an object whose stream is NOT in the lookup
@@ -64,7 +67,7 @@ anchor absent and reap it.
 -type finding() :: #{stream_id := stream_id(), key := rabbitmq_stream_s3:key(), reason := reason()}.
 
 %% The results of the two live reads the sweep depends on. The read-performing
-%% shells (build_lookup/2, build_stream_lookup/2, fresh_enough_to_delete/2,
+%% shells (build_lookup/2, build_stream_lookup/2, still_dangling/1,
 %% anchor_absent/1) hand these to pure decision functions, so every guard is a
 %% total function of read results, testable without a live db or replica cache.
 -type consistent_result() :: {ok, rabbitmq_stream_s3_db:entry()} | {error, term()}.
@@ -79,11 +82,10 @@ anchor absent and reap it.
 -export([
     classify/2,
     still_dangling/1,
+    still_dangling_decision/3,
     lookup_entry/4,
     stream_lookup_decision/5,
-    fresh_enough_decision/3,
     anchor_decision/2,
-    cache_at_committed_epoch/2,
     epoch_permits_sweep/2
 ]).
 -endif.
@@ -184,76 +186,78 @@ make_handler(dry_run) ->
         [Finding | Acc]
     end;
 make_handler(delete) ->
-    fun(#{stream_id := StreamId, key := Key, reason := Reason} = Finding, Acc) ->
+    fun(#{stream_id := StreamId, key := Key} = Finding, Acc) ->
         case still_dangling(Finding) of
             true ->
-                %% still_dangling/1 passed against the live cache floor, but that
-                %% floor is trustworthy only if the cache is at the committed epoch
-                %% (a reset may have committed after the sweep snapshot). The
-                %% quorum read here runs only for an object already judged
-                %% deletable, so it is bounded by the number of orphans, not the
-                %% number of listed objects.
-                case fresh_enough_to_delete(Reason, StreamId) of
-                    true ->
-                        log_finding(Finding),
-                        rabbitmq_stream_s3_reaper:delete_objects(StreamId, [Key]),
-                        [Finding | Acc];
-                    false ->
-                        Acc
-                end;
+                log_finding(Finding),
+                rabbitmq_stream_s3_reaper:delete_objects(StreamId, [Key]),
+                [Finding | Acc];
             false ->
-                ?LOG_INFO(
-                    "GC: not deleting ~ts (stream=~ts): it is no longer below the "
-                    "live first offset; a concurrent manifest reset re-tiered into "
-                    "this range",
-                    [Key, StreamId]
-                ),
                 Acc
         end
     end.
 
-%% Re-validate cache freshness against the committed epoch immediately before an
-%% offset-based deletion. build_lookup/2 (and build_stream_lookup/2) sampled the
-%% committed epoch once, at the start of the sweep; a remote-tier-ahead reset that
-%% commits after that snapshot, on a node whose manifest cache has not yet applied
-%% the sync, leaves the cached floor stale-high at the old epoch while the
-%% committed epoch has advanced. A fresh quorum read of the committed epoch
-%% compared against the cached epoch closes that window: delete only when the
-%% cache is at the committed epoch, otherwise fail closed (a later sweep reclaims a
-%% genuine orphan). Epoch-based (stale manifest) findings need no check: a higher
-%% committed epoch only confirms the manifest is stale.
--spec fresh_enough_to_delete(reason(), stream_id()) -> boolean().
-fresh_enough_to_delete(stale_epoch, _StreamId) ->
+%% Re-validate a finding against the live manifest immediately before deleting
+%% it. Epoch-based findings need no re-check: the epoch is monotonic, and a
+%% deleted stream's anchor never returns (stream_id is unique per incarnation).
+%%
+%% An offset-based finding is re-validated with a fresh quorum read of the
+%% committed epoch followed by one read of the local manifest cache, and the
+%% cache epoch, floor and leading group in the decision all come from that one
+%% read. The sweep sampled the committed epoch once, up front, and a reset that
+%% commits after that lowers the floor and re-tiers live fragments below it. On
+%% a node whose cache has not applied the reset, the cache is behind the
+%% committed epoch and the delete is skipped. Reading the floor and the epoch
+%% from separate cache reads would let the reset's sync land between them, so a
+%% stale-high floor would be paired with a current epoch.
+%%
+%% The quorum read runs only for a candidate already classified as deletable, so
+%% its cost is bounded by the number of orphans, not the number of listed
+%% objects.
+-spec still_dangling(finding()) -> boolean().
+still_dangling(#{reason := stale_epoch}) ->
     true;
-fresh_enough_to_delete(no_anchor, _StreamId) ->
-    %% classify_page/3 already confirmed the anchor absent with a consistent read,
-    %% and a deleted stream's anchor never returns (stream_id is unique per
-    %% incarnation), so the absence is permanent.
+still_dangling(#{reason := no_anchor}) ->
     true;
-fresh_enough_to_delete(below_first_offset, StreamId) ->
+still_dangling(#{reason := below_first_offset, stream_id := StreamId} = Finding) ->
     Consistent = rabbitmq_stream_s3_db:get_consistent(StreamId),
-    fresh_enough_decision(StreamId, Consistent, read_cache_after(Consistent, StreamId)).
+    still_dangling_decision(Finding, Consistent, read_cache_after(Consistent, StreamId)).
 
-%% Pure decision for the offset-based freshness re-check: given the
-%% committed-epoch read and the cache read, delete only when the cache holds a
-%% manifest at exactly the committed epoch. A quorum-read failure or a cache
-%% that lags the committed epoch both fail closed.
--spec fresh_enough_decision(stream_id(), consistent_result(), cache_result()) -> boolean().
-fresh_enough_decision(StreamId, {ok, #{epoch := CommittedEpoch}}, CacheResult) ->
-    case cache_at_committed_epoch(CacheResult, CommittedEpoch) of
+%% Pure decision for an offset-based finding, given the committed-epoch read
+%% and the single cache read that followed it. Delete only when the cache holds
+%% a manifest at exactly the committed epoch and the object is still below that
+%% manifest's floor and is not its leading group. A quorum-read failure, a
+%% cache behind the committed epoch, a cache with no recorded epoch, and a
+%% pending or missing row all fail closed; a later sweep reclaims a genuine
+%% orphan.
+-spec still_dangling_decision(finding(), consistent_result(), cache_result()) -> boolean().
+still_dangling_decision(
+    #{stream_id := StreamId, key := Key},
+    {ok, #{epoch := CommittedEpoch}},
+    {#manifest{} = Manifest, CommittedEpoch}
+) ->
+    case below_live_floor(StreamId, Key, Manifest) of
         true ->
             true;
         false ->
             ?LOG_INFO(
-                "GC: not deleting under stream ~ts: local manifest cache "
-                "epoch ~p does not match the committed epoch ~p; a reset "
-                "committed after the sweep snapshot and this node has not "
-                "applied it. A later sweep reclaims a genuine orphan.",
-                [StreamId, cache_epoch(CacheResult), CommittedEpoch]
+                "GC: not deleting ~ts (stream=~ts): it is no longer below the "
+                "live first offset; a concurrent manifest reset re-tiered into "
+                "this range",
+                [Key, StreamId]
             ),
             false
     end;
-fresh_enough_decision(StreamId, {error, Reason}, _CacheResult) ->
+still_dangling_decision(#{stream_id := StreamId}, {ok, #{epoch := CommittedEpoch}}, CacheResult) ->
+    ?LOG_INFO(
+        "GC: not deleting under stream ~ts: local manifest cache epoch ~p does "
+        "not match the committed epoch ~p; a reset may have committed after the "
+        "sweep snapshot and this node has not applied it. A later sweep "
+        "reclaims a genuine orphan.",
+        [StreamId, cache_epoch(CacheResult), CommittedEpoch]
+    ),
+    false;
+still_dangling_decision(#{stream_id := StreamId}, {error, Reason}, _CacheResult) ->
     ?LOG_INFO(
         "GC: not deleting under stream ~ts: could not re-read the committed "
         "epoch with quorum (~p); failing closed",
@@ -261,72 +265,38 @@ fresh_enough_decision(StreamId, {error, Reason}, _CacheResult) ->
     ),
     false.
 
-%% Pure decision for fresh_enough_to_delete/2: the cache must hold a manifest at
-%% exactly the committed epoch. A cache behind the committed epoch (the
-%% reset-after-snapshot window), a cache with no recorded epoch (a legacy
-%% put_manifest/2 entry), or no manifest at all all fail closed.
--spec cache_at_committed_epoch(
-    {#manifest{}, osiris:epoch() | undefined} | undefined, osiris:epoch()
-) -> boolean().
-cache_at_committed_epoch({#manifest{}, CommittedEpoch}, CommittedEpoch) ->
-    true;
-cache_at_committed_epoch(_CacheResult, _CommittedEpoch) ->
-    false.
-
--spec cache_epoch({#manifest{}, osiris:epoch() | undefined} | undefined) ->
-    osiris:epoch() | undefined.
+-spec cache_epoch(cache_result()) -> osiris:epoch() | undefined.
 cache_epoch({#manifest{}, Epoch}) ->
     Epoch;
 cache_epoch(undefined) ->
     undefined.
 
-%% Re-validate an offset-based finding against the live manifest immediately
-%% before deleting it. The sweep's safety argument is that first_offset only
-%% moves forward, so a snapshot floor is never above the live floor. A
-%% remote-tier-ahead reset breaks that: it lowers first_offset and re-tiers live
-%% fragments (with fresh UIDs) at offsets below the snapshot floor. The reset
-%% lowers the cached floor before it re-uploads, so re-reading the live floor here
-%% and skipping anything now at or above it restores the assumption; a genuine
-%% orphan skipped by a transient drop is reclaimed by a later sweep. Epoch-based
-%% (manifest) findings need no re-check: epoch is genuinely monotonic.
+%% Whether an offset-based key is still below the live floor. A remote-tier-ahead
+%% reset lowers first_offset and re-tiers live fragments (with fresh UIDs) at
+%% offsets below a sweep's snapshot floor, and the reset lowers the cached floor
+%% before it re-uploads, so comparing against the live floor protects them.
 %%
-%% A group finding additionally re-validates the leading-group carve-out against
-%% the live manifest. classify_group/3 protected the SNAPSHOT leading group, but
-%% the carve-out (referenced_group_key) is captured once at build_lookup time. A
-%% reset followed by forward retention can install a NEW leading group below the
-%% live floor that the stale snapshot does not recognise, so an offset-only
-%% re-check here would delete the live referenced leading group. Re-deriving the
-%% carve-out from the live manifest closes that.
--spec still_dangling(finding()) -> boolean().
-still_dangling(#{reason := stale_epoch}) ->
-    true;
-still_dangling(#{reason := no_anchor}) ->
-    %% The anchor was confirmed absent (consistent read) in classify_page/3 and
-    %% the absence is permanent, so there is nothing to re-validate.
-    true;
-still_dangling(#{reason := below_first_offset, stream_id := StreamId, key := Key}) ->
-    rabbitmq_stream_s3_manifest_replica:with_manifest(StreamId, #{
-        resolved => fun(#manifest{first_offset = FirstOffset} = Manifest) ->
-            case parse_key(Key) of
-                {data, _StreamId, Offset} ->
-                    Offset < FirstOffset;
-                {group, _StreamId, Offset} ->
-                    case history_bound(Manifest) of
-                        undefined ->
-                            Offset < FirstOffset andalso
-                                not live_leading_group(StreamId, Key, Manifest);
-                        Bound ->
-                            Offset < Bound
-                    end;
-                _ ->
-                    false
-            end
-        end,
-        %% No live manifest to compare against (a pending marker whose manifest
-        %% has not resolved yet, or a missing row): do not delete (a later
-        %% sweep reclaims a genuine orphan once a floor is known again).
-        pending => fun() -> false end
-    }).
+%% A group additionally re-validates the leading-group carve-out against the live
+%% manifest. classify_group/3 protected the snapshot leading group, but a reset
+%% followed by forward retention can install a new leading group below the live
+%% floor that the snapshot does not recognise. When old roots are kept, a group
+%% is checked against the live history bound instead.
+-spec below_live_floor(stream_id(), rabbitmq_stream_s3:key(), #manifest{}) -> boolean().
+below_live_floor(StreamId, Key, #manifest{first_offset = FirstOffset} = Manifest) ->
+    case parse_key(Key) of
+        {data, _StreamId, Offset} ->
+            Offset < FirstOffset;
+        {group, _StreamId, Offset} ->
+            case history_bound(Manifest) of
+                undefined ->
+                    Offset < FirstOffset andalso
+                        not live_leading_group(StreamId, Key, Manifest);
+                Bound ->
+                    Offset < Bound
+            end;
+        _ ->
+            false
+    end.
 
 %% Whether the group object Key is protected by the LIVE manifest's leading-group
 %% carve-out: it is the live referenced leading group, or the live manifest is in
@@ -950,156 +920,117 @@ drain_checks(Acc) ->
     after 0 -> Acc
     end.
 
-%% A candidate deletion is re-validated against the live first_offset just before
-%% deleting. A remote-tier-ahead reset lowers first_offset and re-tiers live
-%% fragments below a sweep's snapshot floor; the re-validation must skip them
-%% while still reclaiming genuine orphans below the live floor. This is the
-%% durability hole that an offset-only snapshot check would open.
-still_dangling_respects_live_first_offset_test_() ->
-    {setup,
-        fun() ->
-            {ok, Pid} = rabbitmq_stream_s3_manifest_replica:start_link(),
-            unlink(Pid),
-            Pid
-        end,
-        fun(Pid) -> gen_server:stop(Pid) end, fun(_) ->
-            StreamId = <<"gc-revalidate-stream">>,
-            %% Live, post-reset floor: first_offset lowered to 800.
-            ok = rabbitmq_stream_s3_manifest_replica:put_manifest(
-                StreamId, #manifest{first_offset = 800, next_offset = 800}
-            ),
-            Orphan = #{
-                stream_id => StreamId,
-                key =>
-                    <<"rabbitmq/stream/gc-revalidate-stream/data/00000000000000000700.0000002a.fragment">>,
-                reason => below_first_offset
-            },
-            ReTiered = #{
-                stream_id => StreamId,
-                key =>
-                    <<"rabbitmq/stream/gc-revalidate-stream/data/00000000000000000850.0000002b.fragment">>,
-                reason => below_first_offset
-            },
-            StaleManifest = #{
-                stream_id => StreamId,
-                key =>
-                    <<"rabbitmq/stream/gc-revalidate-stream/metadata/root.00000000000000000007.1.0000aabb.manifest">>,
-                reason => stale_epoch
-            },
-            [
-                %% 700 < live floor 800: a genuine orphan, still deletable.
-                ?_assert(still_dangling(Orphan)),
-                %% 850 >= live floor 800: a reset re-tiered into this range. A
-                %% sweep that snapshotted the old floor (e.g. 1000) would have
-                %% marked it; the live floor protects it.
-                ?_assertNot(still_dangling(ReTiered)),
-                %% Epoch-based findings are not re-checked (epoch is monotonic).
-                ?_assert(still_dangling(StaleManifest))
-            ]
-        end}.
+%% An offset-based candidate is re-validated against the live first_offset just
+%% before deleting. A remote-tier-ahead reset lowers first_offset and re-tiers
+%% live fragments below a sweep's snapshot floor; the re-validation must skip
+%% them while still reclaiming genuine orphans below the live floor.
+still_dangling_respects_live_first_offset_test() ->
+    StreamId = <<"gc-revalidate-stream">>,
+    %% Live, post-reset floor: first_offset lowered to 800.
+    Cache = {#manifest{first_offset = 800, next_offset = 800}, 2},
+    Orphan = #{
+        stream_id => StreamId,
+        key =>
+            <<"rabbitmq/stream/gc-revalidate-stream/data/00000000000000000700.0000002a.fragment">>,
+        reason => below_first_offset
+    },
+    ReTiered = #{
+        stream_id => StreamId,
+        key =>
+            <<"rabbitmq/stream/gc-revalidate-stream/data/00000000000000000850.0000002b.fragment">>,
+        reason => below_first_offset
+    },
+    %% 700 < live floor 800: a genuine orphan, still deletable.
+    ?assert(still_dangling_decision(Orphan, committed(2), Cache)),
+    %% 850 >= live floor 800: a reset re-tiered into this range.
+    ?assertNot(still_dangling_decision(ReTiered, committed(2), Cache)).
 
-%% A group finding re-validates the leading-group carve-out against the LIVE
+%% With a history, a group is re-validated against the live history bound, not
+%% the floor and the leading group.
+still_dangling_respects_live_history_bound_test() ->
+    History = #manifest_history{first = 500, oldest = #manifest_ref{epoch = 2, uid = 1}},
+    Cache = {#manifest{first_offset = 800, next_offset = 800, history = History}, 2},
+    Group = fun(Offset) ->
+        #{
+            stream_id => <<"s">>,
+            key => rabbitmq_stream_s3:group_key(<<"s">>, #group_ref{
+                offset = Offset, kind = ?MANIFEST_KIND_GROUP, uid = 42
+            }),
+            reason => below_first_offset
+        }
+    end,
+    ?assert(still_dangling_decision(Group(400), committed(2), Cache)),
+    ?assertNot(still_dangling_decision(Group(600), committed(2), Cache)).
+
+%% Epoch-based findings are not re-checked, so they need no live reads.
+still_dangling_epoch_findings_test() ->
+    ?assert(
+        still_dangling(#{
+            stream_id => <<"s">>,
+            key => <<"rabbitmq/stream/s/metadata/root.00000000000000000001.1.0000aabb.manifest">>,
+            reason => stale_epoch
+        })
+    ),
+    ?assert(
+        still_dangling(#{
+            stream_id => <<"s">>,
+            key => <<"rabbitmq/stream/s/data/00000000000000000100.0000002a.fragment">>,
+            reason => no_anchor
+        })
+    ).
+
+%% A group finding re-validates the leading-group carve-out against the live
 %% manifest, not just the live floor. A reset followed by forward retention can
-%% install a new leading group below the live floor; the sweep's snapshot carve-out
-%% predates it, so an offset-only re-check would delete the live referenced
-%% leading group. The live re-derivation must protect it while still reclaiming a
-%% genuine orphan group at the same range (distinguished by uid).
-still_dangling_group_respects_live_leading_group_test_() ->
-    {setup,
-        fun() ->
-            {ok, Pid} = rabbitmq_stream_s3_manifest_replica:start_link(),
-            unlink(Pid),
-            Pid
-        end,
-        fun(Pid) -> gen_server:stop(Pid) end, fun(_) ->
-            StreamId = <<"gc-leading-revalidate-stream">>,
-            LeadingUid = 16#0000002b,
-            %% Live manifest: floor 870, with a leading group at 850 (straddling
-            %% the floor after a reset + forward retention) still referenced.
-            ok = rabbitmq_stream_s3_manifest_replica:put_manifest(
-                StreamId,
-                #manifest{
-                    first_offset = 870,
-                    next_offset = 2000,
-                    entries = group_entry(850, ?MANIFEST_KIND_GROUP, LeadingUid)
-                }
-            ),
-            LiveLeadingKey = rabbitmq_stream_s3:group_key(
-                StreamId, #group_ref{offset = 850, kind = ?MANIFEST_KIND_GROUP, uid = LeadingUid}
-            ),
-            LiveLeading = #{
-                stream_id => StreamId, key => LiveLeadingKey, reason => below_first_offset
-            },
-            %% Same offset, different uid: a stale group object, not the live
-            %% leading one, so a genuine orphan.
-            StaleAtLeadingOffset = #{
-                stream_id => StreamId,
-                key =>
-                    <<"rabbitmq/stream/gc-leading-revalidate-stream/metadata/00000000000000000850.0000002a.group">>,
-                reason => below_first_offset
-            },
-            %% A deep orphan group well below the floor.
-            DeepOrphanGroup = #{
-                stream_id => StreamId,
-                key =>
-                    <<"rabbitmq/stream/gc-leading-revalidate-stream/metadata/00000000000000000500.00000099.group">>,
-                reason => below_first_offset
-            },
-            [
-                %% The live leading group is below the floor but referenced: keep it.
-                ?_assertNot(still_dangling(LiveLeading)),
-                %% A stale object at the same offset (different uid) is a real
-                %% orphan: delete it.
-                ?_assert(still_dangling(StaleAtLeadingOffset)),
-                %% A deep orphan group below the floor: delete it.
-                ?_assert(still_dangling(DeepOrphanGroup))
-            ]
-        end}.
+%% install a new leading group below the live floor that the sweep's snapshot
+%% does not know; the live re-derivation must protect it while still reclaiming
+%% a genuine orphan group at the same offset (distinguished by uid).
+still_dangling_group_respects_live_leading_group_test() ->
+    StreamId = <<"gc-leading-revalidate-stream">>,
+    LeadingUid = 16#0000002b,
+    %% Live manifest: floor 870, with a leading group at 850 (straddling the
+    %% floor after a reset and forward retention) still referenced.
+    Cache = {
+        #manifest{
+            first_offset = 870,
+            next_offset = 2000,
+            entries = group_entry(850, ?MANIFEST_KIND_GROUP, LeadingUid)
+        },
+        2
+    },
+    LiveLeadingKey = rabbitmq_stream_s3:group_key(
+        StreamId, #group_ref{offset = 850, kind = ?MANIFEST_KIND_GROUP, uid = LeadingUid}
+    ),
+    Finding = fun(Key) ->
+        #{stream_id => StreamId, key => Key, reason => below_first_offset}
+    end,
+    StaleAtLeadingOffset =
+        <<"rabbitmq/stream/gc-leading-revalidate-stream/metadata/00000000000000000850.0000002a.group">>,
+    DeepOrphanGroup =
+        <<"rabbitmq/stream/gc-leading-revalidate-stream/metadata/00000000000000000500.00000099.group">>,
+    ?assertNot(still_dangling_decision(Finding(LiveLeadingKey), committed(2), Cache)),
+    ?assert(still_dangling_decision(Finding(StaleAtLeadingOffset), committed(2), Cache)),
+    ?assert(still_dangling_decision(Finding(DeepOrphanGroup), committed(2), Cache)).
 
-%% With no live manifest (cache miss), a candidate is not deleted: there is no
-%% floor to confirm it is still an orphan.
-still_dangling_without_manifest_keeps_object_test_() ->
-    {setup,
-        fun() ->
-            {ok, Pid} = rabbitmq_stream_s3_manifest_replica:start_link(),
-            unlink(Pid),
-            Pid
-        end,
-        fun(Pid) -> gen_server:stop(Pid) end, fun(_) ->
-            Finding = #{
-                stream_id => <<"gc-no-manifest-stream">>,
-                key =>
-                    <<"rabbitmq/stream/gc-no-manifest-stream/data/00000000000000000100.0000002a.fragment">>,
-                reason => below_first_offset
-            },
-            [?_assertNot(still_dangling(Finding))]
-        end}.
+%% The cache read must be at the committed epoch. A cache behind it (a reset
+%% committed after the sweep snapshot and this node has not applied it), a
+%% cache with no recorded epoch, a pending or missing row and a failed quorum
+%% read all fail closed, even for an object below the cached floor.
+still_dangling_fails_closed_test() ->
+    Orphan = #{
+        stream_id => <<"gc-fail-closed-stream">>,
+        key =>
+            <<"rabbitmq/stream/gc-fail-closed-stream/data/00000000000000000100.0000002a.fragment">>,
+        reason => below_first_offset
+    },
+    Manifest = #manifest{first_offset = 1000, next_offset = 1000},
+    ?assert(still_dangling_decision(Orphan, committed(7), {Manifest, 7})),
+    ?assertNot(still_dangling_decision(Orphan, committed(7), {Manifest, 6})),
+    ?assertNot(still_dangling_decision(Orphan, committed(7), {Manifest, undefined})),
+    ?assertNot(still_dangling_decision(Orphan, committed(7), undefined)),
+    ?assertNot(still_dangling_decision(Orphan, {error, timeout}, {Manifest, 7})).
 
-%% fresh_enough_to_delete/2 (see the moduledoc, guard 3): an offset-based finding
-%% is deletable only when the local manifest cache is at the committed epoch. A
-%% cache behind the committed epoch is the reset-after-snapshot window and must
-%% fail closed.
-cache_at_committed_epoch_matches_test() ->
-    ?assert(cache_at_committed_epoch({#manifest{first_offset = 100}, 7}, 7)).
-
-%% A cache behind the committed epoch (a reset committed after the sweep snapshot,
-%% sync not yet applied) fails closed.
-cache_at_committed_epoch_stale_test() ->
-    ?assertNot(cache_at_committed_epoch({#manifest{first_offset = 100}, 6}, 7)).
-
-%% A legacy put_manifest/2 entry has no recorded epoch: fail closed.
-cache_at_committed_epoch_undefined_epoch_test() ->
-    ?assertNot(cache_at_committed_epoch({#manifest{first_offset = 100}, undefined}, 7)).
-
-%% No manifest at all: fail closed.
-cache_at_committed_epoch_no_manifest_test() ->
-    ?assertNot(cache_at_committed_epoch(undefined, 7)).
-
-%% Stale-manifest (epoch-based) findings are not floor-based: a higher committed
-%% epoch only confirms staleness, so the freshness re-check is skipped and they
-%% remain deletable.
-fresh_enough_to_delete_stale_epoch_test() ->
-    ?assert(fresh_enough_to_delete(stale_epoch, <<"any-stream">>)).
+committed(Epoch) ->
+    {ok, #{epoch => Epoch}}.
 
 %% When old roots are kept, a group is an orphan only below the history bound,
 %% whatever the leading entry is, and roots are left to the root reaper.
