@@ -235,10 +235,10 @@ end}.
 %% Automatic garbage collection
 %%
 
-%% Whether a delete-mode GC sweep runs automatically on an interval. A sweep
-%% lists the whole bucket and makes strongly-consistent metadata reads, so it is
-%% off by default; orphan GC via the stream_s3_gc CLI command remains available
-%% on demand.
+%% Whether a GC sweep runs automatically on an interval, in the mode
+%% stream_s3.gc.mode sets. A sweep lists every object under rabbitmq/stream/ and
+%% makes strongly-consistent metadata reads, so it is off by default; orphan GC
+%% via the stream_s3_gc CLI command remains available on demand.
 
 {mapping, "stream_s3.gc.enabled", "rabbitmq_stream_s3.gc_enabled", [
     {datatype, {enum, [true, false]}}

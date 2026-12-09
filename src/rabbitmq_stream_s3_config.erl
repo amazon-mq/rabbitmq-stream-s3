@@ -331,9 +331,10 @@ bucket_check_enabled() ->
 bucket_check_interval() ->
     application:get_env(?APP, bucket_check_interval, 300_000).
 
-%% Whether a delete-mode GC sweep runs automatically on an interval. A sweep
-%% lists the whole bucket and makes strongly-consistent metadata reads, so it is
-%% off by default; orphan GC via the CLI remains available on demand.
+%% Whether a GC sweep runs automatically on an interval, in the mode gc_mode/0
+%% sets. A sweep lists every object under rabbitmq/stream/ and makes
+%% strongly-consistent metadata reads, so it is off by default; orphan GC via
+%% the CLI remains available on demand.
 -spec gc_enabled() -> boolean().
 gc_enabled() ->
     application:get_env(?APP, gc_enabled, false).
