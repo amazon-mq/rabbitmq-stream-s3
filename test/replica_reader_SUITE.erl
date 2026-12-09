@@ -1122,6 +1122,12 @@ delete_segment(Config, Offset) ->
 
 %% Cut the stopped writer's log after a chunk, as Osiris truncates a replica's
 %% log to the leader's timeline.
+leader_first_chunk(Config) ->
+    WriterCfg = ?config(writer_cfg, Config),
+    Dir = filename:join(?config(osiris_dir, Config), maps:get(name, WriterCfg)),
+    {{First, _Last}, _Epochs} = osiris_log:overview(Dir),
+    First.
+
 truncate_local_log(Config, {Epoch, ChunkId}) ->
     WriterCfg = ?config(writer_cfg, Config),
     Dir = filename:join(?config(osiris_dir, Config), maps:get(name, WriterCfg)),
@@ -2030,8 +2036,6 @@ leader_change_truncates_the_remote_tier(Config) ->
     ReaderCfg = reader_config(Writer1, Config),
     #{shared := Shared} = ReaderCfg,
     ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 5000),
-    C = osiris_log_shared:first_chunk_id(Shared),
-    ?assert(C < Last, {layout, C, Manifest1}),
 
     %% A consumer reads the old timeline from the remote tier up to the
     %% manifest's last chunk.
@@ -2042,6 +2046,11 @@ leader_change_truncates_the_remote_tier(Config) ->
     %% Leader change: the leader lost its chunks after C.
     ClusterCfg = maps:merge(WriterCfg, #{replica_nodes => [ReplicaNode]}),
     ok = osiris:stop_cluster(ClusterCfg),
+    %% C is read once the cluster is stopped: retention can move the first
+    %% chunk on while it runs, and truncating after a chunk the log no longer
+    %% holds would empty it.
+    C = leader_first_chunk(Config),
+    ?assert(C > 0 andalso C < Last, {layout, C, Manifest1}),
     truncate_local_log(Config, {1, C}),
     {Writer2, _} = start_cluster(Config, [ReplicaNode], SegmentSize#{epoch => 2}, Remote),
 
