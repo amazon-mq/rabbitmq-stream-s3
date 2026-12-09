@@ -169,9 +169,10 @@ returned by the functional core module.
         "Number of remote tier retention evaluations that failed (crashed or timed "
         "out). Distinct from evaluations that ran and found nothing to remove."},
     {manifest_resolution_failures, ?C_MANIFEST_RESOLUTION_FAILURES, counter,
-        "Number of times manifest resolution could not reach the metadata store or "
-        "object store and scheduled a retry, rather than treating the remote tier as "
-        "empty. A sustained non-zero rate means a stream cannot start tiering."},
+        "Number of times manifest resolution, reconciliation with the leader's log, or "
+        "opening the leader's log after it failed and scheduled a retry, rather than "
+        "treating the remote tier as empty. A sustained non-zero rate means a stream "
+        "cannot start tiering."},
     {transfer_retries, ?C_TRANSFER_RETRIES, counter,
         "Fragment upload retries scheduled (both transient and non-transient errors). "
         "A sustained non-zero rate means uploads are not succeeding on the first try."},
@@ -1507,6 +1508,7 @@ reconcile_and_start(
                         "retrying",
                         [StreamId, Reason]
                     ),
+                    inc(State0, ?C_MANIFEST_RESOLUTION_FAILURES, 1),
                     erlang:send_after(1000, self(), retry_resolve),
                     State0
             end;
@@ -1517,6 +1519,7 @@ reconcile_and_start(
             ?LOG_WARNING(
                 "~ts could not read the leader's log overview (~p); retrying", [StreamId, Reason]
             ),
+            inc(State0, ?C_MANIFEST_RESOLUTION_FAILURES, 1),
             erlang:send_after(1000, self(), retry_resolve),
             State0
     end.
@@ -1758,6 +1761,7 @@ commit_failed(Reason, _Old, #state{cfg = #cfg{stream = StreamId}} = State) ->
         "~ts could not commit its reconciled manifest (~p); retrying",
         [StreamId, Reason]
     ),
+    inc(State, ?C_MANIFEST_RESOLUTION_FAILURES, 1),
     erlang:send_after(1000, self(), retry_resolve),
     State.
 
@@ -1915,6 +1919,7 @@ start_reading0(
                 "Failed to open data reader for stream ~ts: ~p",
                 [StreamId, Reason]
             ),
+            inc(State1, ?C_MANIFEST_RESOLUTION_FAILURES, 1),
             erlang:send_after(1000, self(), retry_resolve),
             reset_for_recovery(State1)
     catch

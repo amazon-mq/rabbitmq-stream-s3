@@ -84,6 +84,7 @@ groups() ->
             upload_path_recovers_from_trimmed_segment,
             reconciliation_fences_the_manifest,
             reconciliation_truncates_a_divergent_tail,
+            reconciliation_counts_a_failed_truncation,
             reconciliation_matches_a_leader_that_starts_after_it,
             reconciliation_resets_without_a_common_chunk,
             reconcile_reattaches_orphaned_writer,
@@ -1021,6 +1022,26 @@ reconciliation_matches_a_leader_that_starts_after_it(Config) ->
         rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId)
     ),
     ?assertMatch([0, 3, 6 | _], list_fragment_offsets(Config)).
+
+%% A truncation whose prefix copy fails is retried, and each retry counts as a
+%% resolution failure, so a stream stuck in reconciliation can be alerted on.
+reconciliation_counts_a_failed_truncation(Config) ->
+    StreamId = ?config(stream_id, Config),
+    seed_two_fragments(Config),
+    truncate_local_log(Config, {1, 4}),
+    ok = application:set_env(
+        rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fault
+    ),
+    ok = rabbitmq_stream_s3_api_fault:setup(),
+    ok = rabbitmq_stream_s3_api_fault:fail_next(put, <<".fragment">>, timeout),
+
+    _ = start_writer(Config, #{epoch => 2}, #{fragment_target_size => 700}),
+    ?awaitMatch(
+        {#manifest{next_offset = 5, epochs = [{1, 4}]}, 2},
+        rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+        10000
+    ),
+    ?assertEqual(1, stream_counter(Config, manifest_resolution_failures)).
 
 %% The new writer lost its whole log, so the manifest shares no chunk with it.
 %% The manifest is discarded, its objects are deleted, and tiering restarts from

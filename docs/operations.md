@@ -397,7 +397,7 @@ These metrics decompose disk-resident bytes by their position in the upload pipe
 |-------------------------------------|---------|-------------------------------------------------------------------|
 | `rabbitmq_stream_s3_manifests_resolved`                | counter | Times a non-empty manifest was resolved on startup                |
 | `rabbitmq_stream_s3_manifests_resolved_empty`          | counter | Times an empty manifest was resolved on startup: a new stream, one that has not persisted a manifest, or one whose manifest reconciliation reset |
-| `rabbitmq_stream_s3_manifest_resolution_failures`      | counter | Resolutions that hit a transient store or object error and were retried instead of resolving empty |
+| `rabbitmq_stream_s3_manifest_resolution_failures`      | counter | Resolutions, reconciliations with the leader's log, and openings of the leader's log afterwards that failed and were retried instead of resolving empty |
 | `rabbitmq_stream_s3_local_log_ahead_recoveries`        | counter | Times the replica reader discarded the remote manifest because the local log starts at or past its next offset: retention deleted un-uploaded data, or a new leader's log starts there in an older epoch |
 | `rabbitmq_stream_s3_remote_tier_ahead_recoveries`      | counter | Times the replica reader discarded the remote manifest because no chunk in it is on the leader's timeline (after a leader election or data-directory loss) |
 | `rabbitmq_stream_s3_timeline_truncations`              | counter | Times the replica reader cut the tail of the remote manifest because it had diverged from the leader's timeline |
