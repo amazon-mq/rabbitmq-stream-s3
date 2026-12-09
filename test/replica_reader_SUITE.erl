@@ -69,6 +69,7 @@ groups() ->
         {single_node, [], [
             registry_lifecycle,
             uploads_fragments,
+            verify_reports_missing_and_unreferenced_objects,
             fragment_spans_segment_boundary,
             range_advances_monotonically,
             retention_reclaims_uploaded_segments,
@@ -101,6 +102,7 @@ groups() ->
             remote_retention_deletes_fragments,
             remote_retention_on_update,
             remote_retention_survives_multiple_persist_cycles,
+            remote_retention_never_deletes_a_committed_object,
             uploads_rebalance_into_group,
             remote_retention_deletes_within_group,
             remote_retention_deletes_all_fragments,
@@ -355,6 +357,38 @@ uploads_fragments(Config) ->
     %% Range starts at 0 and covers all data.
     {0, NextOffset} = get_range(Config),
     ?assert(NextOffset >= 200).
+
+%% stream_s3_verify finds nothing wrong with a stream the writer uploaded, then
+%% reports a deleted fragment as missing and an object no root references as
+%% unreferenced.
+verify_reports_missing_and_unreferenced_objects(Config) ->
+    StreamId = ?config(stream_id, Config),
+    Writer = start_writer(Config, #{fragment_target_size => 500}),
+    lists:foreach(
+        fun(_) -> osiris_writer:write(Writer, <<"payload that is reasonably sized">>) end,
+        lists:seq(1, 200)
+    ),
+    flush_writer(Writer),
+    ok = await_offset(StreamId, 199),
+
+    {ok, #{missing := [], unreferenced := [], referenced := Referenced}} =
+        rabbitmq_stream_s3_verify:verify_for(StreamId),
+    ?assert(Referenced >= 2),
+
+    [Offset | _] = list_fragment_offsets(Config),
+    DataDir = filename:join([
+        ?config(remote_dir, Config), "rabbitmq", "stream", binary_to_list(StreamId), "data"
+    ]),
+    [Deleted] = filelib:wildcard(
+        filename:join(DataDir, lists:flatten(io_lib:format("~20..0b.*", [Offset])))
+    ),
+    ok = file:delete(Deleted),
+    Orphan = rabbitmq_stream_s3:fragment_key(StreamId, 999_999, 16#0badf00d),
+    ok = rabbitmq_stream_s3_api:put(Orphan, <<"orphan">>),
+
+    {ok, #{missing := [Missing], unreferenced := [Orphan]}} =
+        rabbitmq_stream_s3_verify:verify_for(StreamId),
+    ?assertEqual(filename:basename(Deleted), filename:basename(binary_to_list(Missing))).
 
 fragment_spans_segment_boundary(Config) ->
     StreamId = ?config(stream_id, Config),
@@ -1526,6 +1560,57 @@ remote_retention_survives_multiple_persist_cycles(Config) ->
     %% The replica reader must still be alive (no crash from duplicate edits).
     %% get_range advancing proves the retention persist completed successfully.
     ?awaitMatch({20, NextOffset}, get_range(Config), 2000).
+
+%% Retention runs at every persist while the stream is written to, so retention
+%% edits land while persists are in flight and in the same batch of effects as
+%% a persist's completion. Every object the committed root references must be
+%% in the remote tier throughout: retention deletes an object only once a commit
+%% includes its removal.
+remote_retention_never_deletes_a_committed_object(Config) ->
+    StreamId = ?config(stream_id, Config),
+    %% Slow root uploads keep each persist in flight long enough for the
+    %% checks to see the committed root between commits.
+    ok = application:set_env(
+        rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fault
+    ),
+    ok = rabbitmq_stream_s3_api_fault:setup(),
+    ok = rabbitmq_stream_s3_api_fault:delay(put, <<"/metadata/root.">>, 200),
+    Writer = start_writer(
+        Config,
+        #{retention => [{max_bytes, 1500}]},
+        #{fragment_target_size => 500, persist_threshold => 1}
+    ),
+    Self = self(),
+    Producer = spawn_link(fun() -> produce(Writer, Self) end),
+    Results = verify_until(StreamId, erlang:monotonic_time(millisecond) + 3000, []),
+    Producer ! stop,
+    receive
+        {produced, N} -> ?assert(N > 50)
+    end,
+    Lost = [R || {ok, #{missing := [_ | _]}} = R <- Results],
+    ?assertEqual([], Lost),
+    ?assert(length([ok || {ok, _} <- Results]) > 5).
+
+produce(Writer, Parent) ->
+    produce(Writer, Parent, 0).
+
+produce(Writer, Parent, N) ->
+    receive
+        stop -> Parent ! {produced, N}
+    after 0 ->
+        ok = osiris_writer:write(Writer, binary:copy(<<"R">>, 300)),
+        flush_writer(Writer),
+        timer:sleep(5),
+        produce(Writer, Parent, N + 1)
+    end.
+
+verify_until(StreamId, Deadline, Acc) ->
+    case erlang:monotonic_time(millisecond) > Deadline of
+        true ->
+            Acc;
+        false ->
+            verify_until(StreamId, Deadline, [rabbitmq_stream_s3_verify:verify_for(StreamId) | Acc])
+    end.
 
 uploads_rebalance_into_group(Config) ->
     %% 5 segments, each producing a fragment (600 bytes > 500 target).

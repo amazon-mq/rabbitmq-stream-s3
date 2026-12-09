@@ -874,6 +874,19 @@ rabbitmq-streams stream_s3_gc my-stream --mode delete
 
 See [Garbage collection](#garbage-collection) below for the mechanism and safety guarantees.
 
+#### Verify a stream's remote tier
+
+Checks that every object the stream's current manifest references is in the remote tier. It walks the tree of the committed root, lists the stream's prefix, and reports the referenced objects that are missing and the objects the root does not reference. It reads S3 and Khepri directly and changes nothing, so it does not rely on the plugin's own state.
+
+```bash
+rabbitmq-streams stream_s3_verify my-stream --vhost /
+# Root at revision 1042 (epoch 3) covering [0, 52000): 412 objects referenced, 415 listed
+# unreferenced: rabbitmq/stream/.../data/00000000000000052000.1a2b3c4d.fragment
+# 0 missing, 1 not referenced by the current root
+```
+
+The command exits with an error when an object is missing, which means its data is lost. Fragments below the manifest's first offset are not checked, because retention deletes them while a group that holds them can still be referenced. An unreferenced object is not an error: it can be an upload that the next commit will reference, an object a kept root references when a grace period is set, or an orphan that GC reclaims. A commit during the check can delete objects the earlier root referenced, so the check reads the current root again after the listing, and starts over when it changed.
+
 #### Manifest history
 
 With a grace period set (see [Manifest history](#manifest-history)), these commands read the kept roots straight from the remote tier and change nothing. Roots a deposed writer uploaded and never committed are listed too, and marked as not committed.
