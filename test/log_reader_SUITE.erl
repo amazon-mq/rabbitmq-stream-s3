@@ -66,6 +66,7 @@ groups() ->
             read_repositions_on_fragment_not_found,
             read_stops_when_a_referenced_fragment_is_missing,
             read_continues_on_a_fragment_replaced_at_its_offset,
+            read_stops_at_a_gap_between_fragments,
             read_stops_when_the_manifest_changes_timeline,
             restarted_reader_keeps_the_timeline_check,
             read_continues_after_retention_once_it_has_delivered,
@@ -545,6 +546,33 @@ read_continues_on_a_fragment_replaced_at_its_offset(Config) ->
     ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Replaced, Epoch),
 
     assert_sequential(read_all(Reader0), N).
+
+%% A manifest that skips a fragment above its first offset has lost data, and
+%% retention does not explain it. A consumer that reaches the gap is closed
+%% rather than reading on from the fragment after it.
+read_stops_at_a_gap_between_fragments(Config) ->
+    StreamId = ?config(stream_id, Config),
+    #{next_offset := NextOffset} = seed_log(Config, [
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]}
+    ]),
+    Writer = start_writer(Config, #{}, #{fragment_target_size => 500}),
+    flush_writer(Writer),
+    await_offset(Config, NextOffset),
+    ReaderCfg = reader_config(Writer, Config),
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
+
+    {Manifest, Epoch} = rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+    <<First:?ENTRY_B/binary, _Second:?ENTRY_B/binary, Third/binary>> =
+        Manifest#manifest.entries,
+    Gapped = Manifest#manifest{entries = <<First/binary, Third/binary>>},
+    ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Gapped, Epoch),
+
+    {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
+    ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader0)),
+    ?assertExit({remote_tier_gap, StreamId, 5, 10}, read_all(Reader0)).
 
 %% A consumer reads the remote tier while the cached manifest is replaced by
 %% one on another timeline, as a new leader's reconciliation does. At the end

@@ -45,6 +45,7 @@ tier.
 -define(C_RESOLVE, 12).
 -define(C_REMOTE_READER_RESTART, 13).
 -define(C_RESOLVE_FAILED_CLOSED, 14).
+-define(C_REMOTE_TIER_GAPS, 15).
 -define(COUNTERS, [
     {remote_init, ?C_REMOTE_INIT, counter, "Readers initialized in remote mode"},
     {local_init, ?C_LOCAL_INIT, counter, "Readers initialized in local mode"},
@@ -71,7 +72,10 @@ tier.
     {remote_reader_restart, ?C_REMOTE_READER_RESTART, counter,
         "Remote tier readers restarted after an unexpected exit"},
     {resolve_failed_closed, ?C_RESOLVE_FAILED_CLOSED, counter,
-        "Offset spec resolutions failed closed on a pending (unresolved) manifest"}
+        "Offset spec resolutions failed closed on a pending (unresolved) manifest"},
+    {remote_tier_gaps, ?C_REMOTE_TIER_GAPS, counter,
+        "Consumers closed because the next remote fragment did not start where the last "
+        "chunk they read ended, and retention does not explain it"}
 ]).
 -define(COUNTER_KEY, {?MODULE, counter}).
 
@@ -514,6 +518,7 @@ send_file0(
                         [Offset],
                         ?DOMAIN
                     ),
+                    ok = check_contiguous(Remote1, Offset),
                     State = State0#?MODULE{
                         mode = Remote1#remote{
                             next_offset = Offset,
@@ -658,6 +663,7 @@ chunk_iterator0(
                     State = State0#?MODULE{mode = Remote},
                     {ok, Header, Iter, State};
                 {next_fragment, Offset} ->
+                    ok = check_contiguous(Remote1, Offset),
                     State = State0#?MODULE{
                         mode = Remote1#remote{
                             next_offset = Offset,
@@ -830,6 +836,7 @@ read_header1(
         {ok, Header} ->
             read_header2(Remote0, Header);
         {next_fragment, Offset} ->
+            ok = check_contiguous(Remote0, Offset),
             Remote = Remote0#remote{next_offset = Offset, position = ?SEGMENT_HEADER_B},
             read_header(Remote);
         {become_local, Offset} ->
@@ -840,6 +847,33 @@ read_header1(
             Err;
         {error, timeout} = Err ->
             Err
+    end.
+
+%% The next fragment must start where the last chunk read ended. It starts
+%% later when retention removed the fragments in between, and then it is at or
+%% below the manifest's first offset. Any other gap or overlap means the
+%% consumer would miss or repeat chunks, so it is closed. Without a resolved
+%% manifest, which happens while the member is released, the jump cannot be
+%% checked and is allowed.
+check_contiguous(#remote{next_offset = Offset}, Offset) ->
+    ok;
+check_contiguous(#remote{stream = StreamId, next_offset = Expected}, Offset) ->
+    First = rabbitmq_stream_s3_manifest_replica:with_manifest(StreamId, #{
+        resolved => fun(#manifest{first_offset = F}) -> F end,
+        pending => fun() -> undefined end
+    }),
+    case First =:= undefined orelse (Offset > Expected andalso Offset =< First) of
+        true ->
+            ok;
+        false ->
+            counters:add(counter(), ?C_REMOTE_TIER_GAPS, 1),
+            ?LOG_WARNING(
+                "Closing the reader for stream ~ts: the next remote fragment starts at ~b, "
+                "but the last chunk it read ended at ~b (manifest first offset ~p)",
+                [StreamId, Offset, Expected, First],
+                ?DOMAIN
+            ),
+            exit({remote_tier_gap, StreamId, Expected, Offset})
     end.
 
 read_header2(

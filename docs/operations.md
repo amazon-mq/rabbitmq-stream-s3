@@ -569,6 +569,9 @@ Owned by `rabbitmq_stream_s3_log_reader`.
 | `rabbitmq_stream_s3_resolve_local`                     | counter | Offset specs resolved to local tier                               |
 | `rabbitmq_stream_s3_resolve_duration_ms`               | counter | Total ms spent resolving offset specs                             |
 | `rabbitmq_stream_s3_resolve`                           | counter | Number of offset spec resolutions                                 |
+| `rabbitmq_stream_s3_remote_reader_restart`             | counter | Remote tier readers restarted after an unexpected exit            |
+| `rabbitmq_stream_s3_resolve_failed_closed`             | counter | Offset spec resolutions failed closed on a pending (unresolved) manifest |
+| `rabbitmq_stream_s3_remote_tier_gaps`                  | counter | Consumers closed because the next remote fragment did not start where the last chunk they read ended, and retention does not explain it. Any increase is a bug or lost data |
 
 ### Remote reader (per-node)
 
