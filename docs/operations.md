@@ -138,7 +138,7 @@ stream_s3.bucket_check.interval = 300000
 
 ### Automatic garbage collection
 
-Garbage collection reclaims dangling S3 objects (see [Garbage collection](#garbage-collection)). It can run automatically on an interval in addition to the on-demand `stream_s3_gc` CLI command. Automatic GC is off by default: a full sweep is a bucket-wide `LIST`, one strongly-consistent read of every stream's metadata, and a consistent read for each stream missing from that metadata and each deletion candidate, and the objects it reclaims (such as a straggler left by the deletion race, or the rest of a deleted stream's prefix after its deletion sweep was abandoned on an error) are not urgent.
+Garbage collection reclaims dangling S3 objects (see [Garbage collection](#garbage-collection)). It can run automatically on an interval in addition to the on-demand `stream_s3_gc` CLI command. Automatic GC is off by default: a full sweep lists the whole bucket and makes strongly-consistent metadata reads, and the objects it reclaims (such as a straggler left by the deletion race, or objects a deletion sweep could not delete) are not urgent.
 
 Each node runs its own timer, but a non-blocking cluster-wide lock ensures only one node sweeps per round, so a larger cluster does not multiply the sweep cost. There is no fixed leader; the sweep survives the loss of any node.
 

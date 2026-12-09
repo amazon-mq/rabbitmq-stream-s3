@@ -331,9 +331,9 @@ bucket_check_enabled() ->
 bucket_check_interval() ->
     application:get_env(?APP, bucket_check_interval, 300_000).
 
-%% Whether a delete-mode GC sweep runs automatically on an interval. A sweep is
-%% a bucket-wide LIST plus one strongly-consistent metadata read per stream, so
-%% it is off by default; orphan GC via the CLI remains available on demand.
+%% Whether a delete-mode GC sweep runs automatically on an interval. A sweep
+%% lists the whole bucket and makes strongly-consistent metadata reads, so it is
+%% off by default; orphan GC via the CLI remains available on demand.
 -spec gc_enabled() -> boolean().
 gc_enabled() ->
     application:get_env(?APP, gc_enabled, false).

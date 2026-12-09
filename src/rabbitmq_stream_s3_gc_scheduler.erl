@@ -10,13 +10,11 @@ Periodically triggers a cross-stream garbage collection sweep.
 path the replica reader uses after a manifest reset). Without a periodic trigger,
 objects that outlive a stream's deletion persist until an operator runs GC by
 hand: a straggler from an upload that completes after the one-shot deletion
-sweep, or the rest of a prefix whose sweep was abandoned on an error.
+sweep, or objects the deletion sweep could not delete.
 
 This server runs a sweep on a timer to make that reclamation self-healing. A full
-sweep is a bucket-wide LIST, one strongly-consistent read of every stream's
-metadata, and a consistent read for each stream missing from that metadata and
-each deletion candidate, so it is off by default and runs on a conservative
-interval when enabled.
+sweep lists the whole bucket and makes strongly-consistent metadata reads, so it
+is off by default and runs on a conservative interval when enabled.
 
 The sweep runs in `delete` mode by default. It can instead be configured to run
 in `dry_run` mode, which only identifies and logs dangling objects without
