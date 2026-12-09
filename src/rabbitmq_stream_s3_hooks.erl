@@ -42,18 +42,28 @@ on_init(writer, Pid, #{name := Name, dir := Dir, shared := Shared, counter := Co
     %% Pass user retention specs (max_bytes, max_age) for remote tier evaluation.
     %% Filter out the {'fun', ...} specs we add — those are for local retention only.
     UserRetention = [S || S <- maps:get(retention, Config, []), element(1, S) =/= 'fun'],
-    StartResult = rabbitmq_stream_s3_replica_reader_sup:start_child(
-        RemoteConfig#{
-            stream => StreamId,
-            writer_pid => Pid,
-            dir => iolist_to_binary(Dir),
-            shared => Shared,
-            counter => Counter,
-            reference => Reference,
-            epoch => Epoch,
-            retention => UserRetention
-        }
-    ),
+    ReaderConfig = RemoteConfig#{
+        stream => StreamId,
+        writer_pid => Pid,
+        dir => iolist_to_binary(Dir),
+        shared => Shared,
+        counter => Counter,
+        reference => Reference,
+        epoch => Epoch,
+        retention => UserRetention
+    },
+    %% A supervisor in the start path can be gone: Osiris calls this hook until
+    %% the hooks are unset, which happens after the plugin's supervision tree
+    %% has stopped, and the top supervisor can be restarting the reader
+    %% supervisor. Discovery when the plugin starts again, or periodic
+    %% reconciliation, attaches a reader to the writer later.
+    StartResult =
+        try
+            rabbitmq_stream_s3_replica_reader_sup:start_child(ReaderConfig)
+        catch
+            exit:{noproc, _} -> {error, noproc};
+            exit:{shutdown, _} -> {error, shutdown}
+        end,
     case StartResult of
         {ok, _} ->
             ok;
@@ -67,11 +77,11 @@ on_init(writer, Pid, #{name := Name, dir := Dir, shared := Shared, counter := Co
         %% attach_writer/1.
         {error, {already_started, _}} ->
             ok;
-        %% A genuine failure to start the tiering reader must not crash the
-        %% writer's log init: the stream still functions on local disk. Surface
-        %% it rather than swallowing it. (A genuine start failure still leaves
-        %% the stream un-tiered; surfacing that more loudly is a separate,
-        %% larger change.)
+        %% A failure to start the tiering reader, including an absent
+        %% supervisor, must not crash the writer's log init: the stream still
+        %% functions on local disk. Surface it rather than swallowing it. (A
+        %% start failure still leaves the stream un-tiered; surfacing that more
+        %% loudly is a separate, larger change.)
         {error, Reason} ->
             ?LOG_WARNING(
                 "Failed to start remote replica reader for stream ~ts: ~p",

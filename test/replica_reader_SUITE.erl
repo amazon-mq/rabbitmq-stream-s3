@@ -95,6 +95,8 @@ groups() ->
             in_flight_uploads_cancelled_on_stream_deletion,
             discover_attaches_to_existing_writer,
             on_init_writer_tolerates_already_started,
+            on_init_writer_survives_missing_reader_sup,
+            on_init_writer_survives_reader_sup_shutdown,
             two_layer_supervision_structure,
             duplicate_start_child_no_orphan_supervisor,
             killed_reader_re_registers_and_resumes,
@@ -224,6 +226,82 @@ on_init_writer_tolerates_already_started(Config) ->
     %% Before this fix it exited with {badmatch, {error, {already_started, _}}}.
     Result = rabbitmq_stream_s3_hooks:on_init(writer, Writer, HookConfig),
     ?assertMatch(#{retention := _}, Result).
+
+on_init_writer_survives_missing_reader_sup(Config) ->
+    %% Regression for #382. A writer that starts while the plugin stops runs
+    %% the init hook after the reader supervisor has gone. The call to the
+    %% supervisor exits with noproc, and the hook must not let that exit crash
+    %% osiris_log:init/2. Reconciliation then attaches a reader to the writer.
+    on_init_without_reader_sup(Config, fun() -> undefined end).
+
+on_init_writer_survives_reader_sup_shutdown(Config) ->
+    %% As above, for a reader supervisor that exits with shutdown before it
+    %% replies to the call.
+    on_init_without_reader_sup(Config, fun() ->
+        Pid = spawn(fun() ->
+            receive
+                {'$gen_call', _, {start_child, _}} -> exit(shutdown)
+            after 5_000 -> exit(start_child_not_received)
+            end
+        end),
+        true = register(rabbitmq_stream_s3_replica_reader_sup, Pid),
+        Pid
+    end).
+
+on_init_without_reader_sup(Config, StartStandIn) ->
+    Sup = rabbitmq_stream_s3_replica_reader_sup,
+    StreamId = ?config(stream_id, Config),
+    Writer = start_writer(Config, #{}),
+    #{shared := Shared, dir := Dir} = gen_batch_server:call(Writer, get_reader_context),
+    Counter = osiris_counters:fetch({osiris_writer, StreamId}),
+    HookConfig = (?config(writer_cfg, Config))#{
+        shared => Shared,
+        dir => Dir,
+        counter => Counter
+    },
+    SupPid = whereis(Sup),
+    %% The periodic reconciler would attach a reader and send the hook down the
+    %% already_started branch instead.
+    Reconciler = whereis(rabbitmq_stream_s3_reconciler),
+    is_pid(Reconciler) andalso sys:suspend(Reconciler),
+    try
+        ReaderPid = rabbitmq_stream_s3_registry:whereis_name({StreamId, node()}),
+        ok = rabbitmq_stream_s3_replica_reader_sup:stop_child(ReaderPid),
+        true = unregister(Sup),
+        StandIn = StartStandIn(),
+        try
+            Result = rabbitmq_stream_s3_hooks:on_init(writer, Writer, HookConfig),
+            ?assertMatch(#{retention := _}, Result),
+            ?assertEqual(
+                undefined,
+                rabbitmq_stream_s3_registry:whereis_name({StreamId, node()})
+            ),
+            ?assertNot(is_pid(StandIn) andalso is_process_alive(StandIn))
+        after
+            restore_registered_name(Sup, SupPid, StandIn)
+        end
+    after
+        is_pid(Reconciler) andalso sys:resume(Reconciler)
+    end,
+    ok = rabbitmq_stream_s3_hooks:reconcile(),
+    ?assertMatch(
+        Pid when is_pid(Pid),
+        rabbitmq_stream_s3_registry:whereis_name({StreamId, node()})
+    ).
+
+restore_registered_name(Name, Pid, StandIn) ->
+    case whereis(Name) of
+        Pid ->
+            ok;
+        undefined ->
+            true = register(Name, Pid);
+        StandIn ->
+            true = unregister(Name),
+            exit(StandIn, kill),
+            true = register(Name, Pid);
+        _Restarted ->
+            ok
+    end.
 
 two_layer_supervision_structure(Config) ->
     %% The replica reader is supervised in two layers: the factory
