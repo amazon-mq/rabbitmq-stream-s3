@@ -30,6 +30,7 @@ all() ->
         persist_complete_emits_range_broadcast_retention,
         persist_complete_triggers_another_if_pending,
         persist_complete_rearms_timer_for_subthreshold_remainder,
+        persist_complete_carries_history,
         persist_failed_conflict_returns_reinitialize,
         persist_failed_not_found_nonzero_revision_stops,
         persist_failed_not_found_zero_revision_reinitializes,
@@ -275,6 +276,37 @@ persist_complete_rearms_timer_for_subthreshold_remainder(_Config) ->
         [{start_persist_timer, _} | _],
         [E || {start_persist_timer, _} = E <- Effects]
     ).
+
+%% A commit's history reaches the live manifest and the replicas, and a history
+%% the root reaper sets is carried by the next commit without starting one.
+persist_complete_carries_history(_Config) ->
+    Ref = fun(R) -> #manifest_ref{revision = R, epoch = 1, uid = R} end,
+    H1 = #manifest_history{first = 0, oldest = Ref(1), oldest_first = 0},
+    {S0, _} = init_core(#{persist_threshold => 1}),
+    S1 = cut_and_complete(S0, 0, 100, 1001),
+    {S2, Effects1} = rabbitmq_stream_s3_replica_reader_core:persist_complete(
+        #{revision => 1, ref => Ref(1), history => H1}, S1
+    ),
+    ?assertEqual(H1, (rabbitmq_stream_s3_replica_reader_core:manifest(S2))#manifest.history),
+    ?assertEqual(Ref(1), (rabbitmq_stream_s3_replica_reader_core:manifest(S2))#manifest.ref),
+    [{broadcast, _, Edits1}] = [E || {broadcast, _, _} = E <- Effects1],
+    ?assertMatch(#edit{history = H1}, lists:last(Edits1)),
+    %% The reaper's history waits for the next commit.
+    H2 = H1#manifest_history{oldest = Ref(2), oldest_first = 50, first = 50},
+    S3 = rabbitmq_stream_s3_replica_reader_core:set_history(H2, S2),
+    {S4, Effects2} = rabbitmq_stream_s3_replica_reader_core:tick(
+        erlang:system_time(millisecond) + 100000, S3
+    ),
+    ?assertEqual([], [E || {start_persist, _, _, _, _, _} = E <- Effects2]),
+    S5 = cut_and_complete(S4, 100, 200, 1002),
+    {S6, Effects3} = rabbitmq_stream_s3_replica_reader_core:persist_complete(
+        #{revision => 2, ref => Ref(2), history => H2}, S5
+    ),
+    ?assertEqual(
+        H2, (rabbitmq_stream_s3_replica_reader_core:persisted_manifest(S6))#manifest.history
+    ),
+    [{broadcast, _, Edits3}] = [E || {broadcast, _, _} = E <- Effects3],
+    ?assertMatch(#edit{history = H2}, lists:last(Edits3)).
 
 persist_failed_conflict_returns_reinitialize(_Config) ->
     {S0, _} = init_core(#{persist_threshold => 1}),

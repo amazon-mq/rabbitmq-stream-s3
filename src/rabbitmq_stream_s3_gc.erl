@@ -56,7 +56,7 @@ anchor absent and reap it.
 -include("include/logging.hrl").
 -include_lib("kernel/include/logger.hrl").
 
--export([run/0, run/1, run_stream/2, run_stream/3]).
+-export([run/0, run/1, run_stream/2, run_stream/3, sweep_stream/2]).
 
 -type mode() :: dry_run | delete.
 -type config() :: #{mode => mode(), writer_epoch => non_neg_integer()}.
@@ -106,7 +106,7 @@ run(Config) when is_map(Config) ->
         {ok, Streams} ->
             Lookup = build_lookup(Streams, Config),
             Fun = make_handler(Mode),
-            Findings = list_and_classify(
+            {_Status, Findings} = list_and_classify(
                 <<"rabbitmq/stream/">>, start, Lookup, Fun, fun anchor_absent/1, []
             ),
             ?LOG_INFO("GC ~ts complete: ~b dangling object(s)", [Mode, length(Findings)]),
@@ -128,19 +128,38 @@ orphaned fragments without a full cross-stream sweep.
 """.
 -spec run_stream(stream_id(), config()) -> {ok, [finding()]}.
 run_stream(StreamId, Config) when is_binary(StreamId), is_map(Config) ->
+    case sweep_stream(StreamId, Config) of
+        {ok, Findings} -> {ok, Findings};
+        {error, {list_failed, _Reason, Findings}} -> {ok, Findings};
+        {error, skipped} -> {ok, []}
+    end.
+
+-doc """
+Like `run_stream/2`, but reports a sweep that was skipped because the
+committed metadata or the local manifest could not be trusted, and a sweep
+that stopped at a failed LIST, with the findings up to it. Deletions are
+handed to the reaper and are not confirmed.
+""".
+-spec sweep_stream(stream_id(), config()) ->
+    {ok, [finding()]} | {error, skipped | {list_failed, term(), [finding()]}}.
+sweep_stream(StreamId, Config) ->
     Mode = maps:get(mode, Config, dry_run),
     case build_stream_lookup(StreamId, Config) of
         {ok, Lookup} ->
             Prefix = rabbitmq_stream_s3:stream_prefix(StreamId),
             Fun = make_handler(Mode),
-            Findings = list_and_classify(Prefix, start, Lookup, Fun, fun anchor_absent/1, []),
-            ?LOG_INFO(
-                "GC ~ts for stream ~ts complete: ~b dangling object(s)",
-                [Mode, StreamId, length(Findings)]
-            ),
-            {ok, Findings};
+            case list_and_classify(Prefix, start, Lookup, Fun, fun anchor_absent/1, []) of
+                {complete, Findings} ->
+                    ?LOG_INFO(
+                        "GC ~ts for stream ~ts complete: ~b dangling object(s)",
+                        [Mode, StreamId, length(Findings)]
+                    ),
+                    {ok, Findings};
+                {{list_failed, Reason}, Findings} ->
+                    {error, {list_failed, Reason, Findings}}
+            end;
         skip ->
-            {ok, []}
+            {error, skipped}
     end.
 
 -doc """
@@ -292,8 +311,13 @@ still_dangling(#{reason := below_first_offset, stream_id := StreamId, key := Key
                 {data, _StreamId, Offset} ->
                     Offset < FirstOffset;
                 {group, _StreamId, Offset} ->
-                    Offset < FirstOffset andalso
-                        not live_leading_group(StreamId, Key, Manifest);
+                    case history_bound(Manifest) of
+                        undefined ->
+                            Offset < FirstOffset andalso
+                                not live_leading_group(StreamId, Key, Manifest);
+                        Bound ->
+                            Offset < Bound
+                    end;
                 _ ->
                     false
             end
@@ -425,8 +449,18 @@ lookup_entry(StreamId, Epoch, FirstOffset, Manifest) ->
         epoch => Epoch,
         first_offset => FirstOffset,
         referenced_group_key => ReferencedGroupKey,
-        skip_groups => SkipGroups
+        skip_groups => SkipGroups,
+        history_bound => history_bound(Manifest)
     }.
+
+%% When old roots are kept, the bound GC deletes no group at or above, from the
+%% manifest's history; see rabbitmq_stream_s3_history. The roots themselves are
+%% left to the writer's root reaper.
+-spec history_bound(#manifest{}) -> osiris:offset() | undefined.
+history_bound(#manifest{history = #manifest_history{} = History}) ->
+    rabbitmq_stream_s3_history:bound(History);
+history_bound(#manifest{}) ->
+    undefined.
 
 %% Determine which group object, if any, must be protected from offset-based GC,
 %% and whether group deletion must be skipped entirely for the stream.
@@ -499,18 +533,18 @@ epoch_permits_sweep(_CommittedEpoch, _Config) ->
     true.
 
 list_and_classify(_Prefix, done, _Lookup, _Fun, _AnchorAbsent, Acc) ->
-    lists:reverse(Acc);
+    {complete, lists:reverse(Acc)};
 list_and_classify(Prefix, Continuation, Lookup, Fun, AnchorAbsent, Acc) ->
     case rabbitmq_stream_s3_api:list(Prefix, Continuation) of
         {ok, [], done} ->
-            lists:reverse(Acc);
+            {complete, lists:reverse(Acc)};
         {ok, Keys, NextContinuation} ->
             Orphans = classify_page(Keys, Lookup, AnchorAbsent),
             NewAcc = lists:foldl(Fun, Acc, Orphans),
             list_and_classify(Prefix, NextContinuation, Lookup, Fun, AnchorAbsent, NewAcc);
         {error, Reason} ->
             ?LOG_WARNING("GC: failed to list objects under ~ts: ~p", [Prefix, Reason]),
-            lists:reverse(Acc)
+            {{list_failed, Reason}, lists:reverse(Acc)}
     end.
 
 %% AnchorAbsent is fun((stream_id()) -> boolean()): true only on a strongly
@@ -588,6 +622,8 @@ classify(Key, Lookup) ->
             end;
         {manifest, StreamId, Epoch} ->
             case Lookup of
+                #{StreamId := #{history_bound := Bound}} when is_integer(Bound) ->
+                    skip;
                 #{StreamId := #{epoch := CurrentEpoch}} when Epoch < CurrentEpoch ->
                     {ok, #{stream_id => StreamId, key => Key, reason => stale_epoch}};
                 #{StreamId := _} ->
@@ -609,6 +645,13 @@ no_anchor_candidate(StreamId, Key) ->
 %% cannot be cheaply identified). See leading_group_info/2.
 -spec classify_group(stream_id(), rabbitmq_stream_s3:key(), map()) ->
     {ok, finding()} | skip.
+classify_group(StreamId, Key, #{history_bound := Bound}) when is_integer(Bound) ->
+    case parse_key(Key) of
+        {group, StreamId, Offset} when Offset < Bound ->
+            {ok, #{stream_id => StreamId, key => Key, reason => below_first_offset}};
+        _ ->
+            skip
+    end;
 classify_group(_StreamId, _Key, #{skip_groups := true}) ->
     skip;
 classify_group(_StreamId, Key, #{referenced_group_key := Key}) ->
@@ -1057,5 +1100,28 @@ cache_at_committed_epoch_no_manifest_test() ->
 %% remain deletable.
 fresh_enough_to_delete_stale_epoch_test() ->
     ?assert(fresh_enough_to_delete(stale_epoch, <<"any-stream">>)).
+
+%% When old roots are kept, a group is an orphan only below the history bound,
+%% whatever the leading entry is, and roots are left to the root reaper.
+classify_with_history_test() ->
+    StreamId = <<"s">>,
+    Lookup = #{
+        StreamId => #{
+            epoch => 3,
+            first_offset => 1000,
+            referenced_group_key => none,
+            skip_groups => true,
+            history_bound => 500
+        }
+    },
+    Below = <<"rabbitmq/stream/s/metadata/00000000000000000400.aabbccdd.kgroup">>,
+    Kept = <<"rabbitmq/stream/s/metadata/00000000000000000600.aabbccdd.group">>,
+    Root = <<"rabbitmq/stream/s/metadata/root.00000000000000000007.1.aabb0011.manifest">>,
+    ?assertMatch({ok, #{reason := below_first_offset}}, classify(Below, Lookup)),
+    ?assertEqual(skip, classify(Kept, Lookup)),
+    ?assertEqual(skip, classify(Root, Lookup)),
+    %% Fragments still follow the floor.
+    Fragment = rabbitmq_stream_s3:fragment_key(StreamId, 900, 1),
+    ?assertMatch({ok, #{reason := below_first_offset}}, classify(Fragment, Lookup)).
 
 -endif.

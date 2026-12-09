@@ -33,7 +33,8 @@ testable without mocks or timing.
     waiters/1,
     retention_started/1,
     retention_complete/2,
-    retention_failed/2
+    retention_failed/2,
+    set_history/2
 ]).
 
 -export_type([state/0, cfg/0, core_effect/0]).
@@ -363,8 +364,15 @@ persist_complete(
     Ref = maps:get(ref, Commit, CommittingManifest#manifest.ref),
     History = maps:get(history, Commit, CommittingManifest#manifest.history),
     Manifest = CommittingManifest#manifest{revision = Revision, ref = Ref, history = History},
+    %% A history set while the persist was in flight is newer than the one the
+    %% commit computed, and the next persist records it.
+    LiveHistory =
+        case Live#manifest.history =:= CommittingManifest#manifest.history of
+            true -> History;
+            false -> Live#manifest.history
+        end,
     HistoryEdits =
-        case History =:= CommittingManifest#manifest.history of
+        case History =:= State0#state.last_persisted_manifest#manifest.history of
             true -> [];
             false -> [(rabbitmq_stream_s3_manifest:new_edit(Manifest))#edit{history = History}]
         end,
@@ -374,7 +382,7 @@ persist_complete(
     Remaining = N - Committed,
     RemainingEdits = lists:sublist(State0#state.edits_since_persist, Remaining),
     State1 = State0#state{
-        manifest = Live#manifest{ref = Ref, history = History},
+        manifest = Live#manifest{ref = Ref, history = LiveHistory},
         persist_in_flight = false,
         last_persisted_manifest = Manifest,
         persisting_manifest = undefined,
@@ -612,6 +620,17 @@ retention_complete(Edit, #state{manifest = Manifest0} = State0) ->
     %% drain_completions/1.
     TimerEffects = rearm_persist_timer_if_pending(PersistEffects, State3),
     {State3, RebalanceEffects ++ PersistEffects ++ TimerEffects}.
+
+-doc """
+Replace the history of the kept roots, after the root reaper found roots that
+expired. The next commit records it, and the replicas receive it with that
+commit's edits. It does not start a commit itself: each commit makes a root
+that later expires, so an idle stream would otherwise commit on every reaper
+run.
+""".
+-spec set_history(#manifest_history{} | undefined, state()) -> state().
+set_history(History, #state{manifest = Manifest} = State) ->
+    State#state{manifest = Manifest#manifest{history = History}}.
 
 -doc """
 A retention evaluation finished without producing an edit: it either failed

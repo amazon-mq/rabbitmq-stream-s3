@@ -157,6 +157,21 @@ stream_s3.gc.interval = 86400000
 stream_s3.gc.mode = delete
 ```
 
+### Manifest history
+
+The manifest history keeps old manifest roots for a grace period, together with the group objects they reference, so that you can look at the remote tier's earlier states when debugging. Each root records the root it replaced, and the roots' keys sort in commit order. Fragments are still deleted when retention drops them, so an old root can reference fragments that are gone. See [Manifest](./manifest.md#history).
+
+A busy stream commits a root about once per `persist_interval_ms`, so a grace period of 72 hours keeps up to about 130,000 roots per stream, typically tens of KiB each.
+
+```ini
+# How long old manifest roots are kept after the root that replaced them
+# was committed, in milliseconds. 0 keeps only the current root.
+# Type: non-negative integer. Default: 0.
+stream_s3.manifest_history.grace_period = 259200000
+```
+
+After the grace period is set back to 0, the kept roots are deleted after the stream's next commit, so an idle stream keeps them until it commits again. That commit records itself as the oldest kept root, the root reaper then deletes the roots below it and the group objects only they referenced, and the history is dropped once nothing is left below the current root.
+
 ### Tuning the upload path
 
 ```ini
@@ -401,6 +416,7 @@ These metrics decompose disk-resident bytes by their position in the upload pipe
 | `rabbitmq_stream_s3_local_log_ahead_recoveries`        | counter | Times the replica reader discarded the remote manifest because the local log starts at or past its next offset: retention deleted un-uploaded data, or a new leader's log starts there in an older epoch |
 | `rabbitmq_stream_s3_remote_tier_ahead_recoveries`      | counter | Times the replica reader discarded the remote manifest because no chunk in it is on the leader's timeline (after a leader election or data-directory loss) |
 | `rabbitmq_stream_s3_timeline_truncations`              | counter | Times the replica reader cut the tail of the remote manifest because it had diverged from the leader's timeline |
+| `rabbitmq_stream_s3_roots_expired`                     | counter | Kept manifest roots whose grace period passed, to be deleted by the root reaper |
 
 #### Retention
 

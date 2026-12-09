@@ -101,20 +101,21 @@ returned by the functional core module.
 -define(C_TRANSFER_RETRIES, 25).
 -define(C_NONTRANSIENT_TRANSFER_RETRIES, 26).
 -define(C_TIMELINE_TRUNCATIONS, 27).
+-define(C_ROOTS_EXPIRED, 28).
 %% Counters above; gauges below. The macro ?NODE_COUNTERS filters by
 %% type, and seshat requires counter indexes to be 1..N sequential. Add
 %% new counters before this divider and renumber the gauges that follow.
--define(C_TRANSFERS_IN_FLIGHT, 28).
--define(C_LAST_PERSIST_TIMESTAMP_MS, 29).
--define(C_MANIFEST_FIRST_OFFSET, 30).
--define(C_MANIFEST_NEXT_OFFSET, 31).
--define(C_MANIFEST_FIRST_TIMESTAMP_MS, 32).
--define(C_REMOTE_BYTES, 33).
--define(C_REMOTE_MESSAGES, 34).
--define(C_BYTES_IN_ASSEMBLY, 35).
--define(C_BYTES_IN_TRANSFER, 36).
--define(C_BYTES_IN_PERSIST, 37).
--define(C_UPLOAD_STALLED_OFFSET, 38).
+-define(C_TRANSFERS_IN_FLIGHT, 29).
+-define(C_LAST_PERSIST_TIMESTAMP_MS, 30).
+-define(C_MANIFEST_FIRST_OFFSET, 31).
+-define(C_MANIFEST_NEXT_OFFSET, 32).
+-define(C_MANIFEST_FIRST_TIMESTAMP_MS, 33).
+-define(C_REMOTE_BYTES, 34).
+-define(C_REMOTE_MESSAGES, 35).
+-define(C_BYTES_IN_ASSEMBLY, 36).
+-define(C_BYTES_IN_TRANSFER, 37).
+-define(C_BYTES_IN_PERSIST, 38).
+-define(C_UPLOAD_STALLED_OFFSET, 39).
 
 -define(STREAM_COUNTERS, [
     {transfers_completed, ?C_TRANSFERS_COMPLETED, counter,
@@ -184,6 +185,8 @@ returned by the functional core module.
     {timeline_truncations, ?C_TIMELINE_TRUNCATIONS, counter,
         "Times the replica reader cut the tail of the remote manifest because it had "
         "diverged from the leader's timeline"},
+    {roots_expired, ?C_ROOTS_EXPIRED, counter,
+        "Kept manifest roots whose grace period passed, to be deleted by the root reaper"},
     {transfers_in_flight, ?C_TRANSFERS_IN_FLIGHT, gauge,
         "Fragments cut and submitted to the governor that have not yet completed"},
     {last_persist_timestamp_ms, ?C_LAST_PERSIST_TIMESTAMP_MS, gauge,
@@ -297,7 +300,12 @@ returned by the functional core module.
     %% Set with `stopping' when a newer writer has committed. The stream is not
     %% gone, so this node's cache row and replica context are left to the
     %% members that remain.
-    deposed = false :: boolean()
+    deposed = false :: boolean(),
+    %% The running root reaper run and when it started, in monotonic
+    %% milliseconds, and the bound of the last GC sweep a run made. See
+    %% rabbitmq_stream_s3_history_reaper.
+    history_reap :: {reference(), integer()} | undefined,
+    history_swept_bound :: osiris:offset() | undefined
 }).
 
 -doc "Start a remote replica reader for the given stream.".
@@ -415,6 +423,7 @@ init(
     %% until resolve_manifest seeds the resolved manifest. Insert-if-absent: a
     %% row surviving a transient reader restart is never downgraded.
     ok = rabbitmq_stream_s3_manifest_replica:mark_pending(StreamId),
+    schedule_history_reap(),
     {ok,
         #state{
             cfg = Cfg,
@@ -582,6 +591,14 @@ handle_cast(_Msg, State) ->
 handle_continue(resolve_manifest, State0) ->
     maybe_stop(resolve_and_start(State0)).
 
+handle_info(reap_history, State) ->
+    schedule_history_reap(),
+    {noreply, maybe_reap_history(State)};
+handle_info({history_reap_result, Tag, Args, Result}, #state{history_reap = {Tag, _}} = State) ->
+    maybe_stop(on_history_reaped(Args, Result, State#state{history_reap = undefined}));
+handle_info({history_reap_result, _Tag, _Args, Result}, State) ->
+    %% A run that was taken to have died. Its result is out of date.
+    {noreply, on_history_reaped(#{}, Result, State)};
 handle_info({osiris_offset, _Ref, _Offset}, State0) ->
     State = drain(State0),
     {noreply, State};
@@ -930,6 +947,136 @@ gc_stream_async(StreamId, WriterEpoch) ->
     ok.
 
 %% ------------------------------------------------------------------
+%% Root reaper (executed in spawned task)
+%% ------------------------------------------------------------------
+
+schedule_history_reap() ->
+    erlang:send_after(
+        rabbitmq_stream_s3_config:manifest_history_reap_interval_ms(), self(), reap_history
+    ),
+    ok.
+
+%% Start a run of the root reaper when the stream keeps old roots and the last
+%% committed root records their history. A run that has not reported back
+%% within ten intervals is taken to have died.
+maybe_reap_history(#state{core = undefined} = State) ->
+    State;
+maybe_reap_history(#state{log = undefined} = State) ->
+    State;
+maybe_reap_history(#state{history_reap = {_Tag, Started}} = State) ->
+    Stale = 10 * rabbitmq_stream_s3_config:manifest_history_reap_interval_ms(),
+    case erlang:monotonic_time(millisecond) - Started > Stale of
+        true -> start_history_reap(State);
+        false -> State
+    end;
+maybe_reap_history(State) ->
+    start_history_reap(State).
+
+start_history_reap(
+    #state{cfg = #cfg{stream = StreamId, epoch = Epoch}, core = Core, history_swept_bound = Swept} =
+        State
+) ->
+    Live = rabbitmq_stream_s3_replica_reader_core:manifest(Core),
+    Persisted = rabbitmq_stream_s3_replica_reader_core:persisted_manifest(Core),
+    case {Persisted, Live} of
+        {
+            #manifest{
+                history = #manifest_history{} = PersistedHistory, ref = #manifest_ref{} = Head
+            },
+            #manifest{history = #manifest_history{} = LiveHistory}
+        } ->
+            Args = #{
+                stream => StreamId,
+                epoch => Epoch,
+                persisted => PersistedHistory,
+                live => LiveHistory,
+                head => Head,
+                grace_period_ms => rabbitmq_stream_s3_config:manifest_history_grace_period_ms(),
+                now_ms => erlang:system_time(millisecond),
+                swept_bound => Swept
+            },
+            Self = self(),
+            Tag = make_ref(),
+            spawn(fun() ->
+                logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_STREAM_S3}),
+                Result =
+                    try
+                        rabbitmq_stream_s3_history_reaper:run(Args)
+                    catch
+                        Class:Reason:Stack ->
+                            {error, {Class, Reason, Stack}}
+                    end,
+                Self ! {history_reap_result, Tag, Args, Result}
+            end),
+            State#state{history_reap = {Tag, erlang:monotonic_time(millisecond)}};
+        _ ->
+            State
+    end.
+
+%% Record the roots that expired in the live manifest's history, which the next
+%% commit records. Once the grace period is zero and no root below the current
+%% one is left, the history is dropped. A result is applied only to the history
+%% the run started from, so a run started before the core was replaced moves
+%% nothing backwards.
+on_history_reaped(
+    #{live := RunLive, head := RunHead},
+    {ok, #{oldest := {OldestRef, _} = Oldest, expired := Expired, drained := Drained} = Result},
+    #state{core = Core0} = State0
+) when Core0 =/= undefined ->
+    State = State0#state{history_swept_bound = maps:get(swept_bound, Result)},
+    Live = rabbitmq_stream_s3_replica_reader_core:manifest(Core0),
+    inc(State, ?C_ROOTS_EXPIRED, length(Expired)),
+    Grace = rabbitmq_stream_s3_config:manifest_history_grace_period_ms(),
+    #manifest{ref = PersistedRef} = rabbitmq_stream_s3_replica_reader_core:persisted_manifest(
+        Core0
+    ),
+    History =
+        case Live#manifest.history of
+            %% Only when no commit landed since the run started, so the run's
+            %% head is still the current root. A commit may have kept the head,
+            %% or failed to delete it, and the next run deletes it. See
+            %% p/gc-history (tcDrainNoCommit).
+            _ when Drained, Grace =:= 0, PersistedRef =:= RunHead ->
+                undefined;
+            RunLive when Expired =/= [] ->
+                rabbitmq_stream_s3_history:expire(
+                    RunLive, Oldest, Expired, rabbitmq_stream_s3_history:first_entry(Live)
+                );
+            H0 ->
+                H0
+        end,
+    case History =:= Live#manifest.history of
+        true ->
+            State;
+        false ->
+            ?LOG_DEBUG(
+                "~ts ~b kept roots expired; the oldest kept root is now at revision ~b",
+                [State#state.cfg#cfg.stream, length(Expired), OldestRef#manifest_ref.revision]
+            ),
+            State#state{
+                core = rabbitmq_stream_s3_replica_reader_core:set_history(History, Core0)
+            }
+    end;
+on_history_reaped(_Args, {ok, _Result}, State) ->
+    State;
+on_history_reaped(_Args, {error, Reason}, #state{cfg = #cfg{stream = StreamId}} = State) ->
+    ?LOG_WARNING("~ts root reaper run failed: ~p", [StreamId, Reason]),
+    State.
+
+%% When old roots are kept, a group object stays until no kept root references
+%% it, and GC reclaims it by offset, so only the fragments in Refs are deleted
+%% now. That holds while the manifest has a history after the grace period is
+%% set back to zero, because the kept roots stay until the root reaper deletes
+%% them.
+-spec deletable_now([#fragment_ref{} | #group_ref{}], #manifest{}) ->
+    [#fragment_ref{} | #group_ref{}].
+deletable_now(Refs, #manifest{history = History}) ->
+    case History =/= undefined orelse rabbitmq_stream_s3_config:keep_manifest_history() of
+        true -> [Ref || #fragment_ref{} = Ref <- Refs];
+        false -> Refs
+    end.
+
+%% ------------------------------------------------------------------
 %% Persist (executed in spawned task)
 %% ------------------------------------------------------------------
 
@@ -974,7 +1121,10 @@ must be known before the commit.
 
 `Reset` marks a root a reset installed. When old roots are kept, the root
 records the history of the kept roots and the previous root stays; otherwise
-the previous root is deleted.
+the previous root is deleted. A manifest that still has a history after the
+grace period was set back to zero records itself as the oldest kept root, so
+the root reaper deletes the kept roots below it before the history is
+dropped.
 """.
 -spec do_commit(
     stream_id(), #manifest{}, non_neg_integer(), term(), rabbitmq_stream_s3_db:revision(), boolean()
@@ -984,13 +1134,16 @@ do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision, Reset) ->
     Revision = ExpectedRevision + 1,
     Ref = #manifest_ref{revision = Revision, epoch = Epoch, uid = rabbitmq_stream_s3:uid()},
     FirstEntry = rabbitmq_stream_s3_history:first_entry(Manifest),
+    Keep = rabbitmq_stream_s3_config:keep_manifest_history(),
     History =
-        case rabbitmq_stream_s3_config:keep_manifest_history(Manifest#manifest.history) of
-            true ->
-                rabbitmq_stream_s3_history:on_commit(
-                    Manifest#manifest.history, FirstEntry, Ref, Reset
-                );
-            false ->
+        case {Keep, Manifest#manifest.history} of
+            {true, PrevHistory} ->
+                rabbitmq_stream_s3_history:on_commit(PrevHistory, FirstEntry, Ref, Reset);
+            %% The grace period was set back to zero: this root is the oldest
+            %% kept root, and the root reaper deletes the roots below it.
+            {false, #manifest_history{}} ->
+                rabbitmq_stream_s3_history:on_commit(undefined, FirstEntry, Ref, false);
+            {false, undefined} ->
                 undefined
         end,
     Meta = #root_meta{
@@ -1006,9 +1159,9 @@ do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision, Reset) ->
         ok ->
             case commit_khepri(StreamId, Ref, Reference, ExpectedRevision) of
                 {ok, OldRef, Revision} ->
-                    case History of
-                        undefined -> delete_old_manifest(StreamId, OldRef);
-                        #manifest_history{} -> ok
+                    case Keep of
+                        false -> delete_old_manifest(StreamId, OldRef);
+                        true -> ok
                     end,
                     {ok, #{revision => Revision, ref => Ref, history => History}};
                 {ok, _OldRef, Other} ->
@@ -1803,7 +1956,7 @@ on_reconciled(match, _Old, _New, [], _LeaderEpochs, _State) ->
 on_reconciled(
     truncate,
     #manifest{next_offset = OldNext, epochs = OldEpochs},
-    #manifest{next_offset = NewNext},
+    #manifest{next_offset = NewNext} = New,
     Deletions,
     LeaderEpochs,
     #state{cfg = #cfg{stream = StreamId}} = State
@@ -1815,7 +1968,7 @@ on_reconciled(
         [StreamId, OldNext, NewNext, length(Deletions), OldEpochs, LeaderEpochs]
     ),
     inc(State, ?C_TIMELINE_TRUNCATIONS, 1),
-    delete_refs(StreamId, Deletions);
+    delete_refs(StreamId, deletable_now(Deletions, New));
 on_reconciled(
     local_ahead,
     #manifest{next_offset = OldNext},
@@ -1837,7 +1990,7 @@ on_reconciled(
 on_reconciled(
     timeline_reset,
     #manifest{first_offset = OldFirst, next_offset = OldNext, epochs = OldEpochs},
-    #manifest{first_offset = LocalFirst},
+    #manifest{first_offset = LocalFirst} = New,
     Deletions,
     LeaderEpochs,
     #state{cfg = #cfg{stream = StreamId}} = State
@@ -1849,7 +2002,7 @@ on_reconciled(
         [StreamId, OldFirst, OldNext, length(Deletions), LocalFirst, OldEpochs, LeaderEpochs]
     ),
     inc(State, ?C_REMOTE_TIER_AHEAD_RECOVERIES, 1),
-    delete_refs(StreamId, Deletions).
+    delete_refs(StreamId, deletable_now(Deletions, New)).
 
 delete_refs(_StreamId, []) ->
     ok;
@@ -2571,7 +2724,10 @@ on_persist_completed(#manifest{} = Manifest, State) ->
 
 flush_deferred_deletions(#state{deferred_deletions = []}) ->
     ok;
-flush_deferred_deletions(#state{deferred_deletions = Refs, cfg = #cfg{stream = StreamId}}) ->
+flush_deferred_deletions(#state{
+    deferred_deletions = Refs0, cfg = #cfg{stream = StreamId}, core = Core
+}) ->
+    Refs = deletable_now(Refs0, rabbitmq_stream_s3_replica_reader_core:manifest(Core)),
     Keys = [rabbitmq_stream_s3:ref_key(StreamId, Ref) || Ref <- Refs],
     rabbitmq_stream_s3_reaper:delete_objects(StreamId, Keys).
 
