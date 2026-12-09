@@ -575,6 +575,7 @@ Owned by `rabbitmq_stream_s3_remote_reader`. One counter set per node, summed ac
 | `rabbitmq_stream_s3_read`                              | counter | Number of reads                                                   |
 | `rabbitmq_stream_s3_remote_reader_total_requests`      | counter | S3 requests initiated                                             |
 | `rabbitmq_stream_s3_remote_reader_fatal_errors`        | counter | Remote readers stopped by a non-retryable S3 error                |
+| `rabbitmq_stream_s3_remote_reader_referenced_fragment_missing` | counter | Remote readers stopped because a fragment the manifest references is missing. Any increase means data in the remote tier was lost |
 | `rabbitmq_stream_s3_remote_reader_inflight_target`     | gauge   | Requests a remote reader is aiming to keep in flight               |
 | `rabbitmq_stream_s3_remote_reader_fetch_rate_bytes`    | gauge   | Bytes/s S3 delivered over the last sample                          |
 | `rabbitmq_stream_s3_remote_reader_serve_rate_bytes`    | gauge   | Bytes/s handed to the consumer over the last sample                |

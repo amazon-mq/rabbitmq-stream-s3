@@ -38,7 +38,8 @@ it starts and hands it back with every frame.
 - `{cancel_timers, all}` - drop every armed retry timer, and any `retry` event
   an already-fired one has left in the shell's mailbox
 - `{refresh_iterator, Offset | FragmentRef}` - rebuild iterator past the given
-  offset, or past the given fragment if it is still there
+  offset or fragment. A fragment the manifest still references is missing, and
+  the shell stops instead
 - `{observe, Kind}` - report a notable read-path event for metrics
 - `{fatal_error, Reason}` - a non-retryable error is stopping the reader; report it (log + metric) before `stop`
 - `stop` - shut down the remote reader
@@ -439,7 +440,7 @@ step_(State0, {request_error, _Id, Fragment, not_found}) ->
             },
             case State#state.pending of
                 undefined -> {State, [{cancel_requests, all}]};
-                _ -> {State, [{cancel_requests, all}, {refresh_iterator, Fragment}]}
+                _ -> {State, [{cancel_requests, all}, {refresh_iterator, current_fragment(State)}]}
             end;
         false ->
             other_fragment_not_found(Fragment, State0)
@@ -658,6 +659,9 @@ pending(#state{pending = undefined}) -> undefined;
 pending(#state{pending = #pending{offset = O, bytes = B}}) -> {O, B}.
 
 %% @doc Returns the offset of the fragment currently being read.
+current_fragment(State) ->
+    rabbitmq_stream_s3_read_pipeline:current_fragment(pipeline(State)).
+
 -spec current_fragment_offset(state()) -> osiris:offset().
 current_fragment_offset(State) ->
     rabbitmq_stream_s3_read_pipeline:current_fragment_offset(pipeline(State)).
@@ -844,8 +848,10 @@ retry_group_fetch(Backoff, State) ->
 %%
 %% The shell resumes at the first surviving fragment above the offset given.
 not_found_refresh(#state{current_not_found = true} = State) ->
-    %% Path 2: the current fragment 404'd. Refresh past its own offset.
-    {State, [{refresh_iterator, current_fragment_offset(State)}]};
+    %% Path 2: the current fragment 404'd. Refresh past it. The fragment itself,
+    %% not its offset, so that the shell can tell whether the manifest still
+    %% references it.
+    {State, [{refresh_iterator, current_fragment(State)}]};
 not_found_refresh(#state{peeks = Peeks0, peek_tail = Tail0} = State0) ->
     %% Path 1: the prefetched next fragment 404'd. Refresh past it, falling
     %% back to the current offset if the iterator is exhausted (the 404'd

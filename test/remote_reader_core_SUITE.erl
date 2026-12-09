@@ -580,7 +580,7 @@ not_found_triggers_refresh_iterator(_Config) ->
 
     %% Request returns 404.
     {S2, E1} = fail(S1, 0, not_found),
-    ?assertMatch([{cancel_requests, all}, {refresh_iterator, 0}], E1),
+    ?assertMatch([{cancel_requests, all}, {refresh_iterator, #fragment_ref{offset = 0}}], E1),
 
     %% Shell reports no more fragments → become_local.
     {_S3, E2} = rabbitmq_stream_s3_remote_reader_core:step(
@@ -607,13 +607,13 @@ current_fragment_404_no_pending_read_keeps_next_live_fragment(_Config) ->
     ?assertMatch([{cancel_requests, all}], E0),
 
     %% A later read wants bytes past the (empty) buffer, taking the
-    %% current_not_found path. The refresh must target the current 404'd offset
+    %% current_not_found path. The refresh must target the current 404'd fragment
     %% (0), NOT the next live fragment's offset (100). Before the fix this was
     %% {refresh_iterator, 100}, which made the shell skip fragment 100.
     {S2, E1} = rabbitmq_stream_s3_remote_reader_core:step(
         S1, {read, 64, 100, chunk_boundary}
     ),
-    ?assertMatch([{refresh_iterator, 0}], E1),
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 0}}], E1),
 
     %% The shell refreshes past offset 0, leaving the iterator at the live
     %% fragment 100. The reader resumes there rather than skipping to 200.
@@ -661,7 +661,7 @@ current_and_next_404_read_past_current_keeps_surviving_fragment(_Config) ->
     {S4, E1} = rabbitmq_stream_s3_remote_reader_core:step(
         S3, {read, 64 + 1_000_000, 100, chunk_boundary}
     ),
-    ?assertMatch([{refresh_iterator, 0}], E1),
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 0}}], E1),
 
     %% With 0 and 100 both gone from the tier, the refresh lands on the surviving
     %% fragment 200 - not skipped, not become_local.
@@ -1543,7 +1543,9 @@ fragment_404_advances_to_next_fragment(_Config) ->
     {S0, _} = init(stream_id(), FragRef, 64, Iterator),
     %% Issue read, then 404.
     {S1, _} = rabbitmq_stream_s3_remote_reader_core:step(S0, {read, 64, 100, chunk_boundary}),
-    {S2, [{cancel_requests, all}, {refresh_iterator, 0}]} = fail(S1, 0, not_found),
+    {S2, [{cancel_requests, all}, {refresh_iterator, #fragment_ref{offset = 0}}]} = fail(
+        S1, 0, not_found
+    ),
     %% Shell refreshes iterator past offset 0. The iterator's next entry
     %% is fragment 500. Build an iterator where next/1 returns fragment 500.
     Manifest500 = build_manifest([{500, 2_000_000, 99}]),
@@ -1981,14 +1983,14 @@ iterator_refresh_cancels_the_retry_timers(_Config) ->
 
 fragment_404_emits_refresh_iterator(_Config) ->
     %% When the current fragment returns 404, the core emits
-    %% {refresh_iterator, Offset} to advance past the dead fragment.
+    %% {refresh_iterator, Fragment} to advance past the dead fragment.
     FragRef = frag_ref(0, 1_000_000, 42),
     Iterator = mock_iterator([{0, 1_000_000, 42}]),
     {S0, _} = init(stream_id(), FragRef, 64, Iterator),
     %% Issue read, then 404 on current fragment.
     {S1, _} = rabbitmq_stream_s3_remote_reader_core:step(S0, {read, 64, 100, chunk_boundary}),
     {_S2, Effects} = fail(S1, 0, not_found),
-    ?assertMatch([{cancel_requests, all}, {refresh_iterator, 0}], Effects).
+    ?assertMatch([{cancel_requests, all}, {refresh_iterator, #fragment_ref{offset = 0}}], Effects).
 
 known_404_fragment_is_not_refetched(_Config) ->
     %% Retention deleting the current fragment mid-read leaves the reader
@@ -2027,13 +2029,13 @@ known_404_fragment_is_not_refetched(_Config) ->
     ?assertEqual([], outstanding_ranges(S4)),
     %% The first read that cannot be served is what refreshes the iterator.
     {_S5, E5} = read(S4, End + 1, 100),
-    ?assertEqual([{refresh_iterator, 0}], E5).
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 0}}], E5).
 
 last_fragment_404_no_pending_read_refreshes_past_current(_Config) ->
     %% Regression test for issue #193. When the current fragment is the last
     %% in the manifest and 404s while no read is pending, a subsequent read
     %% must not crash with {badmatch, end_of_manifest}. Instead it should
-    %% emit {refresh_iterator, CurrentOffset}.
+    %% emit {refresh_iterator, CurrentFragment}.
     FragRef = frag_ref(0, 1_000_000, 42),
     Iterator = mock_iterator([{0, 1_000_000, 42}]),
     {S0, _} = init(stream_id(), FragRef, 64, Iterator),
@@ -2050,7 +2052,7 @@ last_fragment_404_no_pending_read_refreshes_past_current(_Config) ->
     %% A new read beyond the buffer triggers not_found_check_range.
     %% Before the fix, this crashed with {badmatch, end_of_manifest}.
     {_S4, E3} = rabbitmq_stream_s3_remote_reader_core:step(S3, {read, 600, 100, chunk_boundary}),
-    ?assertMatch([{refresh_iterator, 0}], E3).
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 0}}], E3).
 
 observe_effects_emitted_for_hit_miss_and_transition(_Config) ->
     %% Verify the core emits one `{observe, Kind, ReadSize}` effect per

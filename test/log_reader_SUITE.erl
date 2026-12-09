@@ -64,6 +64,7 @@ groups() ->
             read_across_fragment_boundaries,
             read_from_remote_offset,
             read_repositions_on_fragment_not_found,
+            read_stops_when_a_referenced_fragment_is_missing,
             read_stops_when_the_manifest_changes_timeline,
             restarted_reader_keeps_the_timeline_check,
             read_continues_after_retention_once_it_has_delivered,
@@ -468,6 +469,37 @@ read_repositions_on_fragment_not_found(Config) ->
     %% and advances to the surviving fragment at offset 10.
     Records = read_all(Reader0, 10),
     assert_sequential(Records, 10, NextOffset - 1).
+
+%% A fragment that the manifest still references is missing from the remote
+%% tier, so its data is lost. The consumer is closed rather than skipping the
+%% fragment's offsets.
+read_stops_when_a_referenced_fragment_is_missing(Config) ->
+    StreamId = ?config(stream_id, Config),
+    #{next_offset := NextOffset} = seed_log(Config, [
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]},
+        {segment, [{chunk, #{records => 5, size => 600}}]}
+    ]),
+    Writer = start_writer(Config, #{}, #{fragment_target_size => 500}),
+    flush_writer(Writer),
+    await_offset(Config, NextOffset),
+    ReaderCfg = reader_config(Writer, Config),
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
+    ?assertEqual([0, 5, 10], list_fragment_offsets(Config)),
+
+    DataDir = filename:join([
+        ?config(remote_dir, Config), "rabbitmq", "stream", binary_to_list(StreamId), "data"
+    ]),
+    [Missing] = filelib:wildcard(filename:join(DataDir, "00000000000000000005.*.fragment")),
+    ok = file:delete(Missing),
+    Key = iolist_to_binary(
+        ["rabbitmq/stream/", StreamId, "/data/", filename:basename(Missing)]
+    ),
+
+    {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
+    ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader0)),
+    ?assertExit({remote_tier_fragment_missing, StreamId, Key}, read_all(Reader0)).
 
 %% A consumer reads the remote tier while the cached manifest is replaced by
 %% one on another timeline, as a new leader's reconciliation does. At the end

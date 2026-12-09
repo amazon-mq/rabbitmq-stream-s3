@@ -52,6 +52,12 @@ synchronous feedback is generated.
 -define(C_COMMITTED, 19).
 -define(C_BUFFERED, 20).
 -define(C_STALL_FETCH_BUDGET, 21).
+-define(C_REFERENCED_FRAGMENT_MISSING, 22).
+
+%% How long a reader waits for its manifest cache to reach the committed
+%% revision before it reports a referenced fragment missing.
+-define(MISSING_RECHECKS, 20).
+-define(MISSING_RECHECK_MS, 100).
 -define(COUNTER_KEY, {rabbitmq_stream_s3_remote_reader, counter}).
 -define(COUNTERS, [
     {buffer_hit, ?C_BUFFER_HIT, counter, "Number of reads served from the buffer"},
@@ -90,6 +96,8 @@ synchronous feedback is generated.
         "Placement passes stopped by prefetch_max_depth"},
     {remote_reader_prefetch_stall_fetch_budget, ?C_STALL_FETCH_BUDGET, counter,
         "Placement passes stopped by the cap on what may be committed"},
+    {remote_reader_referenced_fragment_missing, ?C_REFERENCED_FRAGMENT_MISSING, counter,
+        "Remote readers stopped because a fragment the manifest references is missing"},
     {remote_reader_prefetch_stall_buffer, ?C_STALL_BUFFER, counter,
         "Placement passes stopped by the memory ceiling: the consumer is far behind"},
     {remote_reader_prefetch_stall_reach, ?C_STALL_REACH, counter,
@@ -737,6 +745,22 @@ execute_effect(
     State1 = cancel_all_requests(State0),
     %% Synchronous local lookup. Rebuild iterator past the 404'd offset.
     case refresh_iterator(StreamId, NotFound, Last) of
+        {missing, #fragment_ref{offset = Offset} = Ref} ->
+            %% The manifest still references the fragment that is missing, so
+            %% it is lost, not removed by retention. Skipping it would deliver
+            %% a gap.
+            counters:add(counter(), ?C_REFERENCED_FRAGMENT_MISSING, 1),
+            Key = rabbitmq_stream_s3:ref_key(StreamId, Ref),
+            ?LOG_WARNING(
+                "remote_reader for stream ~ts stopping: fragment ~ts at offset ~b is "
+                "missing from the remote tier and the manifest still references it",
+                [StreamId, Key, Offset]
+            ),
+            {State2, _} = execute_effect({cancel_timers, all}, PoolBusy, State1),
+            {State3, _} = execute_effect(
+                {reply, {error, {fragment_missing, StreamId, Key}}}, PoolBusy, State2
+            ),
+            {State3#state{stopping = true}, PoolBusy};
         {timeline_changed, Epochs} ->
             %% The manifest no longer holds the chunks this reader delivered:
             %% a new leader cut or discarded them. Continuing would deliver
@@ -831,6 +855,38 @@ served_chunk(_Result, #state{last = Last}) ->
 %% manifest is only followed if the last chunk this reader served is on its
 %% timeline.
 refresh_iterator(StreamId, NotFound, Last) ->
+    refresh_iterator(StreamId, NotFound, Last, ?MISSING_RECHECKS).
+
+%% A fragment the cached manifest still references can have been deleted by a
+%% commit this node's cache has not applied yet, such as retention on the
+%% writer's node. The fragment is reported missing only once the cache is at
+%% the committed revision, or after waiting for it.
+refresh_iterator(StreamId, NotFound, Last, Rechecks) ->
+    case refresh_iterator0(StreamId, NotFound, Last) of
+        {missing, Ref, CachedRevision, Skipped} ->
+            case rabbitmq_stream_s3_db:get_consistent(StreamId) of
+                {ok, #{revision := Committed}} when Committed =< CachedRevision ->
+                    {missing, Ref};
+                _ when Rechecks > 0 ->
+                    timer:sleep(?MISSING_RECHECK_MS),
+                    refresh_iterator(StreamId, NotFound, Last, Rechecks - 1);
+                Unconfirmed ->
+                    %% The cache did not catch up, or the committed revision
+                    %% could not be read: the loss is not confirmed, and the
+                    %% fragment is skipped as retention's would be.
+                    ?LOG_WARNING(
+                        "remote_reader for stream ~ts: fragment at offset ~b is missing and "
+                        "the cached manifest references it, but the manifest cache is not "
+                        "known to be current (~p); skipping it",
+                        [StreamId, Ref#fragment_ref.offset, Unconfirmed]
+                    ),
+                    Skipped
+            end;
+        Result ->
+            Result
+    end.
+
+refresh_iterator0(StreamId, NotFound, Last) ->
     NotFoundOffset = not_found_offset(NotFound),
     %% A resolved row is never downgraded, so an unresolved (pending, or
     %% missing entirely) row mid-read means the row was released: the member
@@ -858,7 +914,9 @@ refresh_iterator(StreamId, NotFound, Last) ->
     }).
 
 refresh_iterator1(
-    StreamId, NotFound, #manifest{first_offset = First, next_offset = Next} = Manifest
+    StreamId,
+    NotFound,
+    #manifest{first_offset = First, next_offset = Next, revision = Revision} = Manifest
 ) ->
     NotFoundOffset = not_found_offset(NotFound),
     %% This refresh runs in the reader, so its walk is on the same critical path
@@ -867,9 +925,11 @@ refresh_iterator1(
     Iterator0 = rabbitmq_stream_s3_fragment_iterator:init(
         Manifest, NotFoundOffset, look_ahead_group_fun(StreamId)
     ),
-    %% Advance past the 404'd fragment.
+    %% Advance past the 404'd fragment, unless the manifest still references
+    %% it.
+    First0 = rabbitmq_stream_s3_fragment_iterator:next(Iterator0),
     Iterator =
-        case rabbitmq_stream_s3_fragment_iterator:next(Iterator0) of
+        case First0 of
             {ok, Ref, It} ->
                 case skip_on_refresh(Ref, NotFound) of
                     true -> It;
@@ -880,9 +940,22 @@ refresh_iterator1(
         end,
     %% Check if there's anything after.
     Result =
-        case rabbitmq_stream_s3_fragment_iterator:next(Iterator) of
-            {ok, #fragment_ref{offset = NextOff}, _} -> {iterator, NextOff};
-            _ -> end_of_manifest
+        case {First0, rabbitmq_stream_s3_fragment_iterator:next(Iterator)} of
+            {{ok, #fragment_ref{offset = O, uid = U} = MissingRef, _}, After} when
+                is_record(NotFound, fragment_ref),
+                O =:= NotFound#fragment_ref.offset,
+                U =:= NotFound#fragment_ref.uid
+            ->
+                Skipped =
+                    case After of
+                        {ok, _, _} -> Iterator;
+                        _ -> end_of_manifest
+                    end,
+                {missing, MissingRef, Revision, Skipped};
+            {_, {ok, #fragment_ref{offset = NextOff}, _}} ->
+                {iterator, NextOff};
+            _ ->
+                end_of_manifest
         end,
     ?LOG_DEBUG(
         "refresh_iterator for stream '~ts': not_found_offset=~b"
@@ -891,6 +964,7 @@ refresh_iterator1(
     ),
     case Result of
         {iterator, _} -> Iterator;
+        {missing, _, _, _} -> Result;
         end_of_manifest -> end_of_manifest
     end.
 
@@ -1155,7 +1229,8 @@ call_timeout_exceeds_the_deadline_at_every_size_test() ->
 
 %% A truncation on a fragment boundary dropped fragment H at 100 and the leader
 %% then uploaded G at the same offset. A reader whose prefetch of H 404'd must
-%% land on G, not skip it (issue #397).
+%% land on G, not skip it (issue #397). A 404'd fragment that the manifest still
+%% lists is reported missing rather than skipped.
 refresh_reads_a_new_fragment_at_the_404_offset_test() ->
     Entry = fun(Offset, Uid) -> ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_FRAGMENT, 100, Uid) end,
     Manifest = #manifest{
@@ -1172,8 +1247,11 @@ refresh_reads_a_new_fragment_at_the_404_offset_test() ->
     end,
     %% H is gone: G, at its offset with another UID, is read.
     ?assertEqual({100, 3}, First(#fragment_ref{offset = 100, uid = 2, size = 100})),
-    %% The 404'd fragment is still listed: it is skipped.
-    ?assertEqual({200, 4}, First(#fragment_ref{offset = 100, uid = 3, size = 100})),
+    %% The 404'd fragment is still listed: it is missing, and is not skipped.
+    ?assertMatch(
+        {missing, #fragment_ref{offset = 100, uid = 3}, _, _},
+        refresh_iterator1(<<"s">>, #fragment_ref{offset = 100, uid = 3, size = 100}, Manifest)
+    ),
     %% Given only an offset, the fragment at it is skipped, as before.
     ?assertEqual({200, 4}, First(100)).
 

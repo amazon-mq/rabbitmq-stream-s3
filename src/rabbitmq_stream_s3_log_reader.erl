@@ -1466,6 +1466,10 @@ read(RemoteReader, Offset, Bytes, Hint, ReadFun, Attempt) ->
             ok
     end,
     case Result of
+        {error, {fragment_missing, StreamId, Key}} ->
+            %% A fragment the manifest references is missing. Close the consumer
+            %% rather than deliver a gap.
+            exit({remote_tier_fragment_missing, StreamId, Key});
         {error, {timeline_changed, StreamId, Last}} ->
             %% The remote reader found that the manifest no longer holds the
             %% chunks this consumer read, and stopped. Close the consumer, as a

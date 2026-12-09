@@ -149,6 +149,8 @@ If a GET returns 404 (fragment deleted by retention between iterator creation an
 
 The consumer sees a gap (offsets between the deleted fragment and the oldest available are skipped). This is the same behavior as vanilla streaming retention: consumers are repositioned at the oldest available data.
 
+A fragment that the refreshed manifest still references was not removed by retention: its data is lost. The remote reader does not skip it. It first waits up to two seconds for the manifest cache to reach the committed revision, because on a node other than the writer's the cache can lag behind a retention that has already deleted the fragment. If the fragment is still referenced then, the reader increments `remote_reader_referenced_fragment_missing`, logs a warning with the key, and stops, and the log reader exits with `{remote_tier_fragment_missing, StreamId, Key}`, which closes the consumer. If the cache does not catch up, or the committed revision cannot be read, the loss is not confirmed: the reader logs a warning and skips the fragment, as before.
+
 ### Timeline checks
 
 After a leader change, reconciliation can cut or discard chunks that a consumer has already read from the remote tier (see [manifest.md](./manifest.md), Resolving the manifest). A consumer that continued would read chunks of two timelines. The remote reader records the epoch and ID of the last chunk header it served, and the log reader the last chunk it read. They check that chunk whenever the reader moves to a new source of truth:
