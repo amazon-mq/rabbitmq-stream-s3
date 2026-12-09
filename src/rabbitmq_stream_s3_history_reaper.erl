@@ -114,7 +114,7 @@ delete_below(StreamId, OldestRevision, Continuation, N) ->
     case rabbitmq_stream_s3_api:list(Prefix, Continuation) of
         {ok, Keys, Next} ->
             Below = [K || K <- Keys, revision_of(K) < OldestRevision],
-            ok = rabbitmq_stream_s3_reaper:delete_objects_sync(StreamId, Below),
+            ok = rabbitmq_stream_s3_reaper:delete_objects_sync(StreamId, root_expiry, Below),
             Done = Next =:= done orelse length(Below) < length(Keys),
             case Done of
                 true -> {ok, N + length(Below)};

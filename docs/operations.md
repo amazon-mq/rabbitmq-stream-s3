@@ -453,8 +453,16 @@ Owned by `rabbitmq_stream_s3_reaper`.
 
 | Metric                              | Type    | Description                                                       |
 |-------------------------------------|---------|-------------------------------------------------------------------|
-| `rabbitmq_stream_s3_objects_deleted`                   | counter | S3 objects confirmed deleted via the reaper (retention or stream deletion) |
+| `rabbitmq_stream_s3_objects_deleted`                   | counter | S3 objects confirmed deleted via the reaper |
 | `rabbitmq_stream_s3_objects_delete_failed`             | counter | Objects the reaper could not confirm deleted (a DeleteObjects partial or whole-request failure); left for orphan GC |
+| `rabbitmq_stream_s3_objects_delete_requested_retention` | counter | Objects submitted for deletion because remote retention removed them from the manifest |
+| `rabbitmq_stream_s3_objects_delete_requested_old_root` | counter | Objects submitted for deletion because a commit replaced the root |
+| `rabbitmq_stream_s3_objects_delete_requested_root_expiry` | counter | Objects submitted for deletion because the grace period of a kept root passed |
+| `rabbitmq_stream_s3_objects_delete_requested_truncation` | counter | Objects submitted for deletion because reconciliation cut the manifest after a chunk |
+| `rabbitmq_stream_s3_objects_delete_requested_reset` | counter | Objects submitted for deletion because reconciliation discarded the manifest |
+| `rabbitmq_stream_s3_objects_delete_requested_abandoned` | counter | Objects submitted for deletion because the change they were uploaded for was not committed |
+| `rabbitmq_stream_s3_objects_delete_requested_gc` | counter | Objects submitted for deletion because orphan GC found them |
+| `rabbitmq_stream_s3_objects_delete_requested_stream_deletion` | counter | Objects submitted for deletion because their stream was deleted |
 
 ### Lister (per-node)
 
@@ -716,6 +724,16 @@ The alertable signal is disk capacity, observed externally. The plugin cannot pr
 A single `rabbitmq_stream_s3_archival_lag_bytes` metric would not give this decomposition. Knowing "this stream has X bytes behind" does not tell you whether X is sitting in S3 retries, manifest contention, or normal drain latency. The three-stage decomposition pinpoints the failure within seconds.
 
 ## Debugging
+
+### Finding what deleted an object
+
+Every deletion request names its trigger: `retention`, `old_root`, `root_expiry`, `truncation`, `reset`, `abandoned`, `gc` or `stream_deletion`. The reaper logs each request with the stream, the trigger, the number of keys and the first and last key:
+
+```
+Deleting 3 objects of stream __my-stream_1745252105682952932 (retention): rabbitmq/stream/.../data/00000000000000000000.1a2b3c4d.fragment to rabbitmq/stream/.../data/00000000000000001200.5e6f7a8b.fragment
+```
+
+Requests for `old_root` and `gc` are logged at debug level, because a busy stream replaces its root at every commit and GC logs each object it deletes with its reason already. The `objects_delete_requested_<trigger>` counters count the keys per trigger. A key that the log does not account for was deleted by something other than the plugin; S3 server access logs and CloudTrail data events record the caller.
 
 ### CLI commands
 

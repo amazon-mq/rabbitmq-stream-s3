@@ -1207,7 +1207,7 @@ delete_old_manifest(_StreamId, undefined) ->
     ok;
 delete_old_manifest(StreamId, #manifest_ref{} = OldRef) ->
     Key = rabbitmq_stream_s3:ref_key(StreamId, OldRef),
-    rabbitmq_stream_s3_reaper:delete_objects(StreamId, [Key]).
+    rabbitmq_stream_s3_reaper:delete_objects(StreamId, old_root, [Key]).
 
 %% ------------------------------------------------------------------
 %% Effect execution
@@ -1786,7 +1786,7 @@ plan({truncate, ChunkId}, Manifest, _LeaderRange, #state{cfg = #cfg{stream = Str
             }};
         {error, Reason, Created} ->
             %% No manifest references what the failed truncation wrote.
-            ok = delete_refs(StreamId, Created),
+            ok = delete_refs(StreamId, abandoned, Created),
             {error, Reason}
     end;
 plan(
@@ -1949,8 +1949,8 @@ fence_and_start(
             %% objects a truncation wrote. Any other error, such as a timeout,
             %% may still have committed, so the objects are left to leak.
             case Reason of
-                {conflict, _} -> delete_refs(StreamId, Created);
-                not_found -> delete_refs(StreamId, Created);
+                {conflict, _} -> delete_refs(StreamId, abandoned, Created);
+                not_found -> delete_refs(StreamId, abandoned, Created);
                 _ -> ok
             end,
             commit_failed(Reason, Old, State0)
@@ -2006,7 +2006,7 @@ on_reconciled(
         [StreamId, OldNext, NewNext, length(Deletions), OldEpochs, LeaderEpochs]
     ),
     inc(State, ?C_TIMELINE_TRUNCATIONS, 1),
-    delete_refs(StreamId, deletable_now(Deletions, New));
+    delete_refs(StreamId, truncation, deletable_now(Deletions, New));
 on_reconciled(
     local_ahead,
     #manifest{next_offset = OldNext},
@@ -2040,13 +2040,13 @@ on_reconciled(
         [StreamId, OldFirst, OldNext, length(Deletions), LocalFirst, OldEpochs, LeaderEpochs]
     ),
     inc(State, ?C_REMOTE_TIER_AHEAD_RECOVERIES, 1),
-    delete_refs(StreamId, deletable_now(Deletions, New)).
+    delete_refs(StreamId, reset, deletable_now(Deletions, New)).
 
-delete_refs(_StreamId, []) ->
+delete_refs(_StreamId, _Trigger, []) ->
     ok;
-delete_refs(StreamId, Refs) ->
+delete_refs(StreamId, Trigger, Refs) ->
     Keys = [rabbitmq_stream_s3:ref_key(StreamId, Ref) || Ref <- Refs],
-    rabbitmq_stream_s3_reaper:delete_objects(StreamId, Keys).
+    rabbitmq_stream_s3_reaper:delete_objects(StreamId, Trigger, Keys).
 
 %% Build the empty manifest the local-log-ahead recovery (the `reset` operation)
 %% installs at the local floor. first_offset = next_offset = LocalFirst so an
@@ -2766,7 +2766,7 @@ flush_deferred_deletions(
         rabbitmq_stream_s3_replica_reader_core:manifest(Core)
     ),
     Keys = [rabbitmq_stream_s3:ref_key(StreamId, Ref) || Ref <- Refs],
-    ok = rabbitmq_stream_s3_reaper:delete_objects(StreamId, Keys),
+    ok = rabbitmq_stream_s3_reaper:delete_objects(StreamId, retention, Keys),
     State#state{deferred_deletions = Deferred -- Covered, persist_deletions = []}.
 
 update_manifest_gauges(
