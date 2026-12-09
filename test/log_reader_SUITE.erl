@@ -65,6 +65,7 @@ groups() ->
             read_from_remote_offset,
             read_repositions_on_fragment_not_found,
             read_stops_when_a_referenced_fragment_is_missing,
+            read_continues_on_a_fragment_replaced_at_its_offset,
             read_stops_when_the_manifest_changes_timeline,
             restarted_reader_keeps_the_timeline_check,
             read_continues_after_retention_once_it_has_delivered,
@@ -500,6 +501,50 @@ read_stops_when_a_referenced_fragment_is_missing(Config) ->
     {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
     ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader0)),
     ?assertExit({remote_tier_fragment_missing, StreamId, Key}, read_all(Reader0)).
+
+%% A truncation replaces a fragment with a new object at its offset, the
+%% fragment's prefix, and deletes the old one. A reader whose current fragment
+%% 404s must read on from the new object rather than skip its offsets. Here the
+%% new object is a copy under a new UID, and the old key is made to 404 before
+%% the reader opens, so the 404 is on its current fragment.
+read_continues_on_a_fragment_replaced_at_its_offset(Config) ->
+    StreamId = ?config(stream_id, Config),
+    ok = application:set_env(
+        rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fault
+    ),
+    ok = rabbitmq_stream_s3_api_fault:setup(),
+
+    Writer = start_writer(Config, #{fragment_target_size => 1000}),
+    N = 200,
+    write_sequential(Writer, N, 5),
+    ReaderCfg = reader_config(Writer, Config),
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch([S] when S > 0, list_segment_offsets(Config), 1000),
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
+
+    {Manifest, Epoch} = rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+    ?ENTRY(0, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, OldUid, Rest) =
+        Manifest#manifest.entries,
+    NewUid = OldUid bxor 16#ffffffff,
+    OldKey = rabbitmq_stream_s3:fragment_key(StreamId, 0, OldUid),
+    {ok, Data} = rabbitmq_stream_s3_api:get(OldKey),
+    ok = rabbitmq_stream_s3_api:put(rabbitmq_stream_s3:fragment_key(StreamId, 0, NewUid), Data),
+    ok = rabbitmq_stream_s3_api_fault:fail_matching(
+        get_range_async, rabbitmq_stream_s3:format_uid(OldUid), not_found
+    ),
+
+    {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(first, ReaderCfg),
+    ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader0)),
+    Replaced = Manifest#manifest{
+        entries =
+            <<
+                (?ENTRY(0, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, NewUid))/binary,
+                Rest/binary
+            >>
+    },
+    ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Replaced, Epoch),
+
+    assert_sequential(read_all(Reader0), N).
 
 %% A consumer reads the remote tier while the cached manifest is replaced by
 %% one on another timeline, as a new leader's reconciliation does. At the end

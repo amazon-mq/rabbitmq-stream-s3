@@ -161,7 +161,7 @@ After a leader change, reconciliation can cut or discard chunks that a consumer 
 
 Retention does not prune the manifest's epoch history, and the first epoch of a history has no lower bound, so a chunk that retention removed after the consumer read it passes, and the 404 handling above continues as before. A chunk that fails the check closes the consumer: the log reader exits with `{remote_tier_timeline_changed, StreamId, {Epoch, ChunkId}}` in the process that called it, as a CRC failure does, which closes the stream connection, and the client resubscribes. A reader that has not yet delivered a chunk has nothing to check.
 
-After a truncation, a reader positioned in a fragment that was replaced by its prefix gets a 404 and, as for retention, skips to the next fragment after it, so it misses the kept chunks of the replaced fragment that it had not read yet.
+After a truncation, a reader positioned in a fragment that was replaced by its prefix gets a 404 for the old object. The refreshed manifest holds the prefix at the same offset under a new UID, so the reader reads on from the prefix rather than skipping it, and does not miss the kept chunks it had not read yet.
 
 ## Fragment iterator
 
