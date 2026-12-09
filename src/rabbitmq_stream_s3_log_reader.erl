@@ -46,6 +46,7 @@ tier.
 -define(C_REMOTE_READER_RESTART, 13).
 -define(C_RESOLVE_FAILED_CLOSED, 14).
 -define(C_REMOTE_TIER_GAPS, 15).
+-define(C_CRC_VALIDATION_FAILURES, 16).
 -define(COUNTERS, [
     {remote_init, ?C_REMOTE_INIT, counter, "Readers initialized in remote mode"},
     {local_init, ?C_LOCAL_INIT, counter, "Readers initialized in local mode"},
@@ -75,7 +76,9 @@ tier.
         "Offset spec resolutions failed closed on a pending (unresolved) manifest"},
     {remote_tier_gaps, ?C_REMOTE_TIER_GAPS, counter,
         "Consumers closed because the next remote fragment did not start where the last "
-        "chunk they read ended, and retention does not explain it"}
+        "chunk they read ended, and retention does not explain it"},
+    {crc_validation_failures, ?C_CRC_VALIDATION_FAILURES, counter,
+        "Remote tier chunk reads that failed CRC validation"}
 ]).
 -define(COUNTER_KEY, {?MODULE, counter}).
 
@@ -968,6 +971,7 @@ maybe_validate_crc(ChunkId, Crc, Data, DataSize, true) ->
                 " (expected=~b, actual=~b, size=~b)",
                 [ChunkId, Crc, Actual, DataSize]
             ),
+            counters:add(counter(), ?C_CRC_VALIDATION_FAILURES, 1),
             exit({crc_validation_failure, {chunk_id, ChunkId}})
     end.
 
