@@ -417,6 +417,7 @@ These metrics decompose disk-resident bytes by their position in the upload pipe
 | `rabbitmq_stream_s3_remote_tier_ahead_recoveries`      | counter | Times the replica reader discarded the remote manifest because no chunk in it is on the leader's timeline (after a leader election or data-directory loss) |
 | `rabbitmq_stream_s3_timeline_truncations`              | counter | Times the replica reader cut the tail of the remote manifest because it had diverged from the leader's timeline |
 | `rabbitmq_stream_s3_roots_expired`                     | counter | Kept manifest roots whose grace period passed, to be deleted by the root reaper |
+| `rabbitmq_stream_s3_manifest_regressions`              | counter | Persists refused because the new manifest's first or next offset is below the committed one's. Any increase is a bug, and the stream stops tiering until it is fixed |
 
 #### Retention
 
@@ -452,8 +453,16 @@ Owned by `rabbitmq_stream_s3_reaper`.
 
 | Metric                              | Type    | Description                                                       |
 |-------------------------------------|---------|-------------------------------------------------------------------|
-| `rabbitmq_stream_s3_objects_deleted`                   | counter | S3 objects confirmed deleted via the reaper (retention or stream deletion) |
+| `rabbitmq_stream_s3_objects_deleted`                   | counter | S3 objects confirmed deleted via the reaper |
 | `rabbitmq_stream_s3_objects_delete_failed`             | counter | Objects the reaper could not confirm deleted (a DeleteObjects partial or whole-request failure); left for orphan GC |
+| `rabbitmq_stream_s3_objects_delete_requested_retention` | counter | Objects submitted for deletion because remote retention removed them from the manifest |
+| `rabbitmq_stream_s3_objects_delete_requested_old_root` | counter | Objects submitted for deletion because a commit replaced the root |
+| `rabbitmq_stream_s3_objects_delete_requested_root_expiry` | counter | Objects submitted for deletion because the grace period of a kept root passed |
+| `rabbitmq_stream_s3_objects_delete_requested_truncation` | counter | Objects submitted for deletion because reconciliation cut the manifest after a chunk |
+| `rabbitmq_stream_s3_objects_delete_requested_reset` | counter | Objects submitted for deletion because reconciliation discarded the manifest |
+| `rabbitmq_stream_s3_objects_delete_requested_abandoned` | counter | Objects submitted for deletion because the change they were uploaded for was not committed |
+| `rabbitmq_stream_s3_objects_delete_requested_gc` | counter | Objects submitted for deletion because orphan GC found them |
+| `rabbitmq_stream_s3_objects_delete_requested_stream_deletion` | counter | Objects submitted for deletion because their stream was deleted |
 
 ### Lister (per-node)
 
@@ -560,6 +569,9 @@ Owned by `rabbitmq_stream_s3_log_reader`.
 | `rabbitmq_stream_s3_resolve_local`                     | counter | Offset specs resolved to local tier                               |
 | `rabbitmq_stream_s3_resolve_duration_ms`               | counter | Total ms spent resolving offset specs                             |
 | `rabbitmq_stream_s3_resolve`                           | counter | Number of offset spec resolutions                                 |
+| `rabbitmq_stream_s3_remote_reader_restart`             | counter | Remote tier readers restarted after an unexpected exit            |
+| `rabbitmq_stream_s3_resolve_failed_closed`             | counter | Offset spec resolutions failed closed on a pending (unresolved) manifest |
+| `rabbitmq_stream_s3_remote_tier_gaps`                  | counter | Consumers closed because the next remote fragment did not start where the last chunk they read ended, and retention does not explain it. Any increase is a bug or lost data |
 
 ### Remote reader (per-node)
 
@@ -575,6 +587,7 @@ Owned by `rabbitmq_stream_s3_remote_reader`. One counter set per node, summed ac
 | `rabbitmq_stream_s3_read`                              | counter | Number of reads                                                   |
 | `rabbitmq_stream_s3_remote_reader_total_requests`      | counter | S3 requests initiated                                             |
 | `rabbitmq_stream_s3_remote_reader_fatal_errors`        | counter | Remote readers stopped by a non-retryable S3 error                |
+| `rabbitmq_stream_s3_remote_reader_referenced_fragment_missing` | counter | Remote readers stopped because a fragment the manifest references is missing. Any increase means data in the remote tier was lost |
 | `rabbitmq_stream_s3_remote_reader_inflight_target`     | gauge   | Requests a remote reader is aiming to keep in flight               |
 | `rabbitmq_stream_s3_remote_reader_fetch_rate_bytes`    | gauge   | Bytes/s S3 delivered over the last sample                          |
 | `rabbitmq_stream_s3_remote_reader_serve_rate_bytes`    | gauge   | Bytes/s handed to the consumer over the last sample                |
@@ -715,6 +728,16 @@ A single `rabbitmq_stream_s3_archival_lag_bytes` metric would not give this deco
 
 ## Debugging
 
+### Finding what deleted an object
+
+Every deletion request names its trigger: `retention`, `old_root`, `root_expiry`, `truncation`, `reset`, `abandoned`, `gc` or `stream_deletion`. The reaper logs each request with the stream, the trigger, the number of keys and the first and last key:
+
+```
+Deleting 3 objects of stream __my-stream_1745252105682952932 (retention): rabbitmq/stream/.../data/00000000000000000000.1a2b3c4d.fragment to rabbitmq/stream/.../data/00000000000000001200.5e6f7a8b.fragment
+```
+
+Requests for `old_root` and `gc` are logged at debug level, because a busy stream replaces its root at every commit and GC logs each object it deletes with its reason already. The `objects_delete_requested_<trigger>` counters count the keys per trigger. A key that the log does not account for was deleted by something other than the plugin; S3 server access logs and CloudTrail data events record the caller.
+
 ### CLI commands
 
 The plugin adds commands to `rabbitmq-streams` for debugging the upload pipeline.
@@ -850,6 +873,19 @@ rabbitmq-streams stream_s3_gc my-stream --mode delete
 ```
 
 See [Garbage collection](#garbage-collection) below for the mechanism and safety guarantees.
+
+#### Verify a stream's remote tier
+
+Checks that every object the stream's current manifest references is in the remote tier. It walks the tree of the committed root, lists the stream's prefix, and reports the referenced objects that are missing and the objects the root does not reference. It reads S3 and Khepri directly and changes nothing, so it does not rely on the plugin's own state.
+
+```bash
+rabbitmq-streams stream_s3_verify my-stream --vhost /
+# Root at revision 1042 (epoch 3) covering [0, 52000): 412 objects referenced, 415 listed
+# unreferenced: rabbitmq/stream/.../data/00000000000000052000.1a2b3c4d.fragment
+# 0 missing, 1 not referenced by the current root
+```
+
+The command exits with an error when an object is missing, which means its data is lost. Fragments below the manifest's first offset are not checked, because retention deletes them while a group that holds them can still be referenced. An unreferenced object is not an error: it can be an upload that the next commit will reference, an object a kept root references when a grace period is set, or an orphan that GC reclaims. A commit during the check can delete objects the earlier root referenced, so the check reads the current root again after the listing, and starts over when it changed.
 
 #### Manifest history
 

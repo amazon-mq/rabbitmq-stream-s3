@@ -149,6 +149,8 @@ If a GET returns 404 (fragment deleted by retention between iterator creation an
 
 The consumer sees a gap (offsets between the deleted fragment and the oldest available are skipped). This is the same behavior as vanilla streaming retention: consumers are repositioned at the oldest available data.
 
+A fragment that the refreshed manifest still references was not removed by retention: its data is lost. The remote reader does not skip it. It first waits up to two seconds for the manifest cache to reach the committed revision, because on a node other than the writer's the cache can lag behind a retention that has already deleted the fragment. If the fragment is still referenced then, the reader increments `remote_reader_referenced_fragment_missing`, logs a warning with the key, and stops, and the log reader exits with `{remote_tier_fragment_missing, StreamId, Key}`, which closes the consumer. If the cache does not catch up, or the committed revision cannot be read, the loss is not confirmed: the reader logs a warning and skips the fragment, as before.
+
 ### Timeline checks
 
 After a leader change, reconciliation can cut or discard chunks that a consumer has already read from the remote tier (see [manifest.md](./manifest.md), Resolving the manifest). A consumer that continued would read chunks of two timelines. The remote reader records the epoch and ID of the last chunk header it served, and the log reader the last chunk it read. They check that chunk whenever the reader moves to a new source of truth:
@@ -159,7 +161,7 @@ After a leader change, reconciliation can cut or discard chunks that a consumer 
 
 Retention does not prune the manifest's epoch history, and the first epoch of a history has no lower bound, so a chunk that retention removed after the consumer read it passes, and the 404 handling above continues as before. A chunk that fails the check closes the consumer: the log reader exits with `{remote_tier_timeline_changed, StreamId, {Epoch, ChunkId}}` in the process that called it, as a CRC failure does, which closes the stream connection, and the client resubscribes. A reader that has not yet delivered a chunk has nothing to check.
 
-After a truncation, a reader positioned in a fragment that was replaced by its prefix gets a 404 and, as for retention, skips to the next fragment after it, so it misses the kept chunks of the replaced fragment that it had not read yet.
+After a truncation, a reader positioned in a fragment that was replaced by its prefix gets a 404 for the old object. The refreshed manifest holds the prefix at the same offset under a new UID, so the reader reads on from the prefix rather than skipping it, and does not miss the kept chunks it had not read yet.
 
 ## Fragment iterator
 

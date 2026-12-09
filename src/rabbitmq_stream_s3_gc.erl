@@ -190,7 +190,7 @@ make_handler(delete) ->
         case still_dangling(Finding) of
             true ->
                 log_finding(Finding),
-                rabbitmq_stream_s3_reaper:delete_objects(StreamId, [Key]),
+                rabbitmq_stream_s3_reaper:delete_objects(StreamId, gc, [Key]),
                 [Finding | Acc];
             false ->
                 Acc

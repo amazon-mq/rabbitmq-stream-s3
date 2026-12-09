@@ -32,6 +32,7 @@ fragments (via tree-branch-like "group" objects, for large enough streams).
     parse_root_meta/1,
     is_well_formed/1,
     assert_well_formed/1,
+    check_progress/2,
     get_group_fun/1,
     get_group_fun/2,
     get_cached_group_fun/1,
@@ -51,6 +52,29 @@ fragments (via tree-branch-like "group" objects, for large enough streams).
 %% saturated, so the worst case is the two multiplied plus the sleeps between.
 -define(GROUP_FETCH_TIMEOUT_MS, 5_000).
 -define(GROUP_FETCH_RETRIES, 2).
+
+-doc """
+Whether a manifest that a persist commits keeps the range of the one it
+replaces. A persist appends at the end and retention removes from the start,
+so neither offset may go down. Only reconciliation with the leader's log may
+cut the next offset or move the first offset down, and it does not commit
+through a persist.
+""".
+-spec check_progress(t(), t()) ->
+    ok | {error, {manifest_regression, map()}}.
+check_progress(
+    #manifest{first_offset = OldFirst, next_offset = OldNext},
+    #manifest{first_offset = NewFirst, next_offset = NewNext}
+) when NewFirst >= OldFirst, NewNext >= OldNext ->
+    ok;
+check_progress(
+    #manifest{first_offset = OldFirst, next_offset = OldNext, revision = Revision},
+    #manifest{first_offset = NewFirst, next_offset = NewNext}
+) ->
+    {error,
+        {manifest_regression, #{
+            revision => Revision, old => {OldFirst, OldNext}, new => {NewFirst, NewNext}
+        }}}.
 
 -doc "Create the first-group cache ETS table.".
 -spec init() -> ok.
@@ -1093,6 +1117,19 @@ assert_well_formed_raises_test() ->
         assert_well_formed(#manifest{
             first_offset = 0, next_offset = 0, total_size = 0, entries = <<>>
         })
+    ).
+
+check_progress_test() ->
+    Old = #manifest{first_offset = 100, next_offset = 500, revision = 7},
+    ?assertEqual(ok, check_progress(Old, Old)),
+    ?assertEqual(ok, check_progress(Old, Old#manifest{first_offset = 200, next_offset = 600})),
+    ?assertMatch(
+        {error, {manifest_regression, #{old := {100, 500}, new := {100, 400}}}},
+        check_progress(Old, Old#manifest{next_offset = 400})
+    ),
+    ?assertMatch(
+        {error, {manifest_regression, #{new := {50, 500}}}},
+        check_progress(Old, Old#manifest{first_offset = 50})
     ).
 
 -endif.

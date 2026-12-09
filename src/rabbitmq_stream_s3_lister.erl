@@ -153,7 +153,7 @@ page(StreamId, Prefix, Continuation, State) ->
 %% leave the objects for orphan GC) rather than letting it cascade into a lister
 %% crash that would discard the entire queue of pending stream deletions.
 delete_page(StreamId, Keys) ->
-    try rabbitmq_stream_s3_reaper:delete_objects_sync(StreamId, Keys) of
+    try rabbitmq_stream_s3_reaper:delete_objects_sync(StreamId, stream_deletion, Keys) of
         ok -> ok
     catch
         Class:Reason ->

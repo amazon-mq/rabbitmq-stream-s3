@@ -102,20 +102,21 @@ returned by the functional core module.
 -define(C_NONTRANSIENT_TRANSFER_RETRIES, 26).
 -define(C_TIMELINE_TRUNCATIONS, 27).
 -define(C_ROOTS_EXPIRED, 28).
+-define(C_MANIFEST_REGRESSIONS, 29).
 %% Counters above; gauges below. The macro ?NODE_COUNTERS filters by
 %% type, and seshat requires counter indexes to be 1..N sequential. Add
 %% new counters before this divider and renumber the gauges that follow.
--define(C_TRANSFERS_IN_FLIGHT, 29).
--define(C_LAST_PERSIST_TIMESTAMP_MS, 30).
--define(C_MANIFEST_FIRST_OFFSET, 31).
--define(C_MANIFEST_NEXT_OFFSET, 32).
--define(C_MANIFEST_FIRST_TIMESTAMP_MS, 33).
--define(C_REMOTE_BYTES, 34).
--define(C_REMOTE_MESSAGES, 35).
--define(C_BYTES_IN_ASSEMBLY, 36).
--define(C_BYTES_IN_TRANSFER, 37).
--define(C_BYTES_IN_PERSIST, 38).
--define(C_UPLOAD_STALLED_OFFSET, 39).
+-define(C_TRANSFERS_IN_FLIGHT, 30).
+-define(C_LAST_PERSIST_TIMESTAMP_MS, 31).
+-define(C_MANIFEST_FIRST_OFFSET, 32).
+-define(C_MANIFEST_NEXT_OFFSET, 33).
+-define(C_MANIFEST_FIRST_TIMESTAMP_MS, 34).
+-define(C_REMOTE_BYTES, 35).
+-define(C_REMOTE_MESSAGES, 36).
+-define(C_BYTES_IN_ASSEMBLY, 37).
+-define(C_BYTES_IN_TRANSFER, 38).
+-define(C_BYTES_IN_PERSIST, 39).
+-define(C_UPLOAD_STALLED_OFFSET, 40).
 
 -define(STREAM_COUNTERS, [
     {transfers_completed, ?C_TRANSFERS_COMPLETED, counter,
@@ -187,6 +188,8 @@ returned by the functional core module.
         "diverged from the leader's timeline"},
     {roots_expired, ?C_ROOTS_EXPIRED, counter,
         "Kept manifest roots whose grace period passed, to be deleted by the root reaper"},
+    {manifest_regressions, ?C_MANIFEST_REGRESSIONS, counter,
+        "Persists refused because the manifest lost range it covered; any increase is a bug"},
     {transfers_in_flight, ?C_TRANSFERS_IN_FLIGHT, gauge,
         "Fragments cut and submitted to the governor that have not yet completed"},
     {last_persist_timestamp_ms, ?C_LAST_PERSIST_TIMESTAMP_MS, gauge,
@@ -283,7 +286,11 @@ returned by the functional core module.
     %% S3 DELETE until the manifest persist that records their removal
     %% completes. This eliminates the race where a reader sees a stale
     %% manifest pointing to already-deleted objects (issue #166).
-    deferred_deletions = [] :: [#fragment_ref{} | #group_ref{}],
+    %% The objects each retention edit removed, waiting for a commit that
+    %% includes the edit.
+    deferred_deletions = [] :: [{#edit{}, [#fragment_ref{} | #group_ref{}]}],
+    %% The deferred deletions whose edits the in-flight persist includes.
+    persist_deletions = [] :: [{#edit{}, [#fragment_ref{} | #group_ref{}]}],
     %% await_offset callers that arrived before the manifest was reconciled,
     %% while there is no core to wait on. They are handed to the core once it
     %% exists.
@@ -1200,7 +1207,7 @@ delete_old_manifest(_StreamId, undefined) ->
     ok;
 delete_old_manifest(StreamId, #manifest_ref{} = OldRef) ->
     Key = rabbitmq_stream_s3:ref_key(StreamId, OldRef),
-    rabbitmq_stream_s3_reaper:delete_objects(StreamId, [Key]).
+    rabbitmq_stream_s3_reaper:delete_objects(StreamId, old_root, [Key]).
 
 %% ------------------------------------------------------------------
 %% Effect execution
@@ -1294,17 +1301,48 @@ execute_effect(
     {Tasks, []} = rabbitmq_stream_s3_replica_reader_tasks:step({spawn_group, Kind}, Tasks0),
     State0#state{tasks = Tasks, task_io = Io#{group => #{mon => MonRef}}};
 execute_effect(
-    {start_persist, Manifest, Epoch, Reference, ExpectedRevision, _Edits},
-    #state{cfg = #cfg{stream = StreamId}, tasks = Tasks0, task_io = Io} = State
+    {start_persist, Manifest, Epoch, Reference, ExpectedRevision, Edits},
+    #state{
+        cfg = #cfg{stream = StreamId},
+        core = Core,
+        tasks = Tasks0,
+        task_io = Io,
+        deferred_deletions = Deferred
+    } = State0
 ) ->
+    %% The persist's manifest can predate a retention edit deferred earlier in
+    %% the same batch of effects, so what it covers is decided by its edits.
+    State = State0#state{
+        persist_deletions = [B || {Edit, _Refs} = B <- Deferred, lists:member(Edit, Edits)]
+    },
     Self = self(),
     %% The result is tagged with the generation the task was spawned in so a
     %% result that outlives a recovery is correlated to the right incarnation by
     %% the task model rather than by the monitor field alone.
     Gen = rabbitmq_stream_s3_replica_reader_tasks:generation(Tasks0),
+    %% A persist that would lose range the committed manifest covers is a bug:
+    %% the objects it drops would be deleted after the commit. It is refused,
+    %% and fails like any other persist.
+    Progress = rabbitmq_stream_s3_manifest:check_progress(
+        rabbitmq_stream_s3_replica_reader_core:persisted_manifest(Core), Manifest
+    ),
+    case Progress of
+        ok ->
+            ok;
+        {error, {manifest_regression, Details}} ->
+            inc(State, ?C_MANIFEST_REGRESSIONS, 1),
+            ?LOG_ERROR(
+                "~ts refusing to persist a manifest that loses range it covered: ~p",
+                [StreamId, Details]
+            )
+    end,
     {CommitPid, MonRef} = spawn_monitor(fun() ->
         logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_STREAM_S3}),
-        Result = do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision, false),
+        Result =
+            case Progress of
+                ok -> do_commit(StreamId, Manifest, Epoch, Reference, ExpectedRevision, false);
+                {error, _} = Err -> Err
+            end,
         Self ! {persist_result, Gen, Result}
     end),
     %% step(spawn_persist) snapshots the model's pending bytes into the persist
@@ -1473,7 +1511,7 @@ on_remote_retention(Edit, Refs, StreamId, Core0, State) ->
     %% Defer deletion until the persist that includes this retention edit
     %% completes. Deleting now would leave a window where the manifest cache
     %% still lists these objects but S3 has already removed them (issue #166).
-    Deferred = Refs ++ State#state.deferred_deletions,
+    Deferred = [{Edit, Refs} | State#state.deferred_deletions],
     {Core, Effects} = rabbitmq_stream_s3_replica_reader_core:retention_complete(Edit, Core0),
     execute_effects(Effects, State#state{core = Core, deferred_deletions = Deferred}).
 
@@ -1748,7 +1786,7 @@ plan({truncate, ChunkId}, Manifest, _LeaderRange, #state{cfg = #cfg{stream = Str
             }};
         {error, Reason, Created} ->
             %% No manifest references what the failed truncation wrote.
-            ok = delete_refs(StreamId, Created),
+            ok = delete_refs(StreamId, abandoned, Created),
             {error, Reason}
     end;
 plan(
@@ -1911,8 +1949,8 @@ fence_and_start(
             %% objects a truncation wrote. Any other error, such as a timeout,
             %% may still have committed, so the objects are left to leak.
             case Reason of
-                {conflict, _} -> delete_refs(StreamId, Created);
-                not_found -> delete_refs(StreamId, Created);
+                {conflict, _} -> delete_refs(StreamId, abandoned, Created);
+                not_found -> delete_refs(StreamId, abandoned, Created);
                 _ -> ok
             end,
             commit_failed(Reason, Old, State0)
@@ -1968,7 +2006,7 @@ on_reconciled(
         [StreamId, OldNext, NewNext, length(Deletions), OldEpochs, LeaderEpochs]
     ),
     inc(State, ?C_TIMELINE_TRUNCATIONS, 1),
-    delete_refs(StreamId, deletable_now(Deletions, New));
+    delete_refs(StreamId, truncation, deletable_now(Deletions, New));
 on_reconciled(
     local_ahead,
     #manifest{next_offset = OldNext},
@@ -2002,13 +2040,13 @@ on_reconciled(
         [StreamId, OldFirst, OldNext, length(Deletions), LocalFirst, OldEpochs, LeaderEpochs]
     ),
     inc(State, ?C_REMOTE_TIER_AHEAD_RECOVERIES, 1),
-    delete_refs(StreamId, deletable_now(Deletions, New)).
+    delete_refs(StreamId, reset, deletable_now(Deletions, New)).
 
-delete_refs(_StreamId, []) ->
+delete_refs(_StreamId, _Trigger, []) ->
     ok;
-delete_refs(StreamId, Refs) ->
+delete_refs(StreamId, Trigger, Refs) ->
     Keys = [rabbitmq_stream_s3:ref_key(StreamId, Ref) || Ref <- Refs],
-    rabbitmq_stream_s3_reaper:delete_objects(StreamId, Keys).
+    rabbitmq_stream_s3_reaper:delete_objects(StreamId, Trigger, Keys).
 
 %% Build the empty manifest the local-log-ahead recovery (the `reset` operation)
 %% installs at the local floor. first_offset = next_offset = LocalFirst so an
@@ -2704,32 +2742,32 @@ on_persist_completed(#manifest{} = Manifest, State) ->
     %% persist slot when this persist completed; the cumulative bytes-persisted
     %% counter is bumped in apply_persist_decisions where the snapshot is known.
     update_manifest_gauges(Manifest, State),
-    %% Persist succeeded. Now safe to delete objects that retention removed
-    %% from the manifest. The manifest cache is updated, so readers will no
-    %% longer reference these objects.
-    %%
-    %% Flushing all deferred deletions is intentional even when some refs
-    %% belong to retention edits that arrived after this persist's snapshot
-    %% and are still queued in `edits_since_persist`. Those objects are
-    %% deleted from S3 here, but the persisted manifest does not reflect
-    %% their removal until persist N+1 lands. If we crash in this window,
-    %% on restart the persisted manifest will list fragments whose S3
-    %% objects are gone. Readers hitting those fragments get 404s, which
-    %% `rabbitmq_stream_s3_remote_reader` handles by refreshing the
-    %% iterator past the missing offset. End-state is consistent: the
-    %% next retention pass will re-emit the edit and a subsequent persist
-    %% will reconcile the manifest.
-    flush_deferred_deletions(State),
-    State#state{deferred_deletions = []}.
+    %% Persist succeeded. The objects retention removed are deleted once a
+    %% committed manifest no longer references them: those of the retention
+    %% edits this persist includes. Refs from retention edits that
+    %% arrived during the persist are still referenced and wait for the next
+    %% one: deleting them now would leave the committed manifest, and every
+    %% reader of it, pointing at objects that are gone. A recovery drops both
+    %% lists, and orphan GC reclaims what they held.
+    flush_deferred_deletions(State).
 
-flush_deferred_deletions(#state{deferred_deletions = []}) ->
-    ok;
-flush_deferred_deletions(#state{
-    deferred_deletions = Refs0, cfg = #cfg{stream = StreamId}, core = Core
-}) ->
-    Refs = deletable_now(Refs0, rabbitmq_stream_s3_replica_reader_core:manifest(Core)),
+flush_deferred_deletions(#state{persist_deletions = []} = State) ->
+    State;
+flush_deferred_deletions(
+    #state{
+        deferred_deletions = Deferred,
+        persist_deletions = Covered,
+        cfg = #cfg{stream = StreamId},
+        core = Core
+    } = State
+) ->
+    Refs = deletable_now(
+        lists:append([R || {_Edit, R} <- Covered]),
+        rabbitmq_stream_s3_replica_reader_core:manifest(Core)
+    ),
     Keys = [rabbitmq_stream_s3:ref_key(StreamId, Ref) || Ref <- Refs],
-    rabbitmq_stream_s3_reaper:delete_objects(StreamId, Keys).
+    ok = rabbitmq_stream_s3_reaper:delete_objects(StreamId, retention, Keys),
+    State#state{deferred_deletions = Deferred -- Covered, persist_deletions = []}.
 
 update_manifest_gauges(
     #manifest{
@@ -2814,6 +2852,7 @@ reset_for_recovery(
         transfer_timers = #{},
         persist_timer = undefined,
         deferred_deletions = [],
+        persist_deletions = [],
         stalled_transfers = #{}
     }).
 
@@ -2899,7 +2938,8 @@ apply_persist_decisions([{deliver, persist_complete, Commit}], PersistedBytes, S
     ),
     {noreply, derive_gauges(execute_effects(Effects, State1#state{core = Core}))};
 apply_persist_decisions([{deliver, persist_failed, Reason}], _PersistedBytes, State0) ->
-    State1 = clear_task_io(persist, State0),
+    %% Nothing was committed: the deferred deletions wait for the next persist.
+    State1 = clear_task_io(persist, State0#state{persist_deletions = []}),
     State2 = on_persist_failed(Reason, State1),
     %% persist_failed/2 can return a stop effect, so route through maybe_stop/1.
     {Core, Effects} = rabbitmq_stream_s3_replica_reader_core:persist_failed(
