@@ -769,7 +769,7 @@ jobs:
         run: |
           cd p/timeline-reconciliation
           for tc in tcDesign tcDesignCrashTail tcDesignWipeTail tcDesignBelowFloor \
-              tcNoFaultsOnlyMatch tcRetentionGate tcFence; do
+              tcNoFaultsOnlyMatch tcRetentionGate tcFence tcBoundaryMatch; do
             echo "::group::$tc (expect hold)"
             p check -tc "$tc" -i 5000
             echo "::endgroup::"
@@ -819,6 +819,8 @@ jobs:
           expect_failure tcReachTruncateWipe 'Witness: reconciliation reached outcome TRUNCATE'
           expect_failure tcReachResetWipe 'Witness: reconciliation reached outcome RESET'
           expect_failure tcReachResetBelowFloor 'Witness: reconciliation reached outcome RESET'
+          # The leader's log starts at the manifest's next offset in a later epoch.
+          expect_failure tcReachBoundaryMatch 'Witness: reconciliation kept a manifest ending at'
 
   timeline-truncation:
     needs: changes

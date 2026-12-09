@@ -3,9 +3,13 @@
 
 /* Agreement: every manifest a reader commits holds only chunks on the timeline
    of its epoch's leader. A reader that keeps chunks from another timeline
-   fails this at its next commit. */
+   fails this at its next commit. The exception is a manifest kept whole when
+   the leader's log starts right after it: nothing left shows its timeline, and
+   it is off the timeline only after the loss of committed data. Its chunks are
+   not judged at that commit or later ones. */
 spec Agreement observes eLeaderHist, eCommitted {
   var hists: map[int, seq[Chunk]];
+  var unproven: set[Chunk];
 
   start state Watching {
     on eLeaderHist do (p: (epoch: int, hist: seq[Chunk])) {
@@ -15,7 +19,13 @@ spec Agreement observes eLeaderHist, eCommitted {
                           removed: seq[Chunk], isReset: bool, lf: int)) {
       var c: Chunk;
       if (!(p.epoch in hists)) { return; }
+      if (p.reason == RECONCILE && !p.isReset && p.m.n > p.m.f && p.m.n == p.lf) {
+        foreach (c in p.m.chunks) {
+          unproven += (c);
+        }
+      }
       foreach (c in p.m.chunks) {
+        if (c in unproven) { continue; }
         assert OnTimeline(hists[p.epoch], c),
           format("Agreement violated: manifest committed in epoch {0} holds chunk (id={1}, epoch={2}), which is not on that leader's timeline",
             p.epoch, c.id, c.epoch);
@@ -89,6 +99,31 @@ spec Witness observes eWitnessTarget, eCommitted {
       assert o != target,
         format("Witness: reconciliation reached outcome {0} and removed {1} chunk(s)",
           OutcomeName(o), sizeof(p.removed));
+    }
+  }
+}
+
+/* Reachability witness for the boundary rule: fails when a committed
+   reconciliation keeps a manifest whose next offset is where the leader's log
+   starts, with the leader's first chunk in a later epoch than the manifest's
+   last. A failing run shows the rule is exercised. */
+spec BoundaryWitness observes eLeaderHist, eCommitted {
+  var hists: map[int, seq[Chunk]];
+
+  start state Watching {
+    on eLeaderHist do (p: (epoch: int, hist: seq[Chunk])) {
+      hists[p.epoch] = p.hist;
+    }
+    on eCommitted do (p: (epoch: int, m: Manifest, reason: Reason,
+                          removed: seq[Chunk], isReset: bool, lf: int)) {
+      var h: seq[Chunk];
+      if (p.reason != RECONCILE || p.isReset || p.m.n == p.m.f || p.m.n != p.lf) { return; }
+      if (!(p.epoch in hists)) { return; }
+      h = hists[p.epoch];
+      if (p.lf >= sizeof(h)) { return; }
+      assert h[p.lf].epoch <= p.m.chunks[sizeof(p.m.chunks) - 1].epoch,
+        format("Witness: reconciliation kept a manifest ending at {0}, where the leader's log starts in epoch {1}",
+          p.m.n, h[p.lf].epoch);
     }
   }
 }

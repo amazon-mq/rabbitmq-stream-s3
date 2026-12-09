@@ -84,6 +84,8 @@ groups() ->
             upload_path_recovers_from_trimmed_segment,
             reconciliation_fences_the_manifest,
             reconciliation_truncates_a_divergent_tail,
+            reconciliation_counts_a_failed_truncation,
+            reconciliation_matches_a_leader_that_starts_after_it,
             reconciliation_resets_without_a_common_chunk,
             reconcile_reattaches_orphaned_writer,
             reconcile_reseeds_writer_cache_after_restart,
@@ -446,7 +448,7 @@ retained_segments(Segments, Config) ->
     [S || S <- Segments, S >= Holder].
 
 sync_triggers_local_retention_on_idle_replica(Config) ->
-    {Segments, Member} = sync_replica_in_epoch(Config, 1),
+    {Segments, Member, _Counter} = sync_replica_in_epoch(Config, 1),
     %% The sync alone (no edits, no new writes) reclaims the older local
     %% segments, keeping the one that holds the manifest's last chunk.
     ?awaitMatch(
@@ -461,8 +463,13 @@ sync_triggers_local_retention_on_idle_replica(Config) ->
 %% after a leader change its chunks at those offsets may not be the chunks the
 %% manifest describes.
 replica_keeps_segments_for_a_manifest_of_another_epoch(Config) ->
-    {Segments, Member} = sync_replica_in_epoch(Config, 2),
-    timer:sleep(500),
+    {Segments, Member, Counter} = sync_replica_in_epoch(Config, 2),
+    %% The retention run sets the member's segment count when it completes.
+    ?awaitMatch(
+        N when N =:= length(Segments),
+        counters:get(Counter, ?C_OSIRIS_LOG_SEGMENTS),
+        5000
+    ),
     ?assertEqual(Segments, list_segment_offsets(Config)),
     exit(Member, kill).
 
@@ -511,7 +518,7 @@ sync_replica_in_epoch(Config, MemberEpoch) ->
     ]),
     Covering = Manifest#manifest{next_offset = NextOffset},
     ok = rabbitmq_stream_s3_manifest_replica:sync(StreamId, 0, 1, Covering),
-    {Segments, Member}.
+    {Segments, Member, Counter}.
 
 message_count_reflects_remote_tier(Config) ->
     StreamId = ?config(stream_id, Config),
@@ -985,6 +992,57 @@ reconciliation_truncates_a_divergent_tail(Config) ->
     ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader)),
     ?assertEqual(8, length(read_all(Reader))).
 
+%% The new writer's log starts right after the manifest, in a later epoch: user
+%% retention trimmed the segment holding the manifest's last chunk before the
+%% writer's replica reader reconciled. The manifest only holds committed chunks,
+%% so it is kept, and tiering continues from it.
+reconciliation_matches_a_leader_that_starts_after_it(Config) ->
+    StreamId = ?config(stream_id, Config),
+    seed_two_fragments(Config),
+    append_in_new_segment(Config, 2, 6),
+    delete_segment(Config, 0),
+
+    Writer = start_writer(Config, #{epoch => 2}, #{fragment_target_size => 700}),
+    ?awaitMatch(
+        {#manifest{next_offset = 6, epochs = [{1, 5}]}, 2},
+        rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+        5000
+    ),
+    ?assertEqual([0, 3], list_fragment_offsets(Config)),
+    [
+        begin
+            osiris_writer:write(Writer, binary:copy(<<"n">>, 300)),
+            flush_writer(Writer)
+        end
+     || _ <- lists:seq(1, 3)
+    ],
+    await_offset(Config, 10),
+    ?assertMatch(
+        #manifest{first_offset = 0, next_offset = 10, epochs = [{1, 5}, {2, 9}]},
+        rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId)
+    ),
+    ?assertMatch([0, 3, 6 | _], list_fragment_offsets(Config)).
+
+%% A truncation whose prefix copy fails is retried, and each retry counts as a
+%% resolution failure, so a stream stuck in reconciliation can be alerted on.
+reconciliation_counts_a_failed_truncation(Config) ->
+    StreamId = ?config(stream_id, Config),
+    seed_two_fragments(Config),
+    truncate_local_log(Config, {1, 4}),
+    ok = application:set_env(
+        rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fault
+    ),
+    ok = rabbitmq_stream_s3_api_fault:setup(),
+    ok = rabbitmq_stream_s3_api_fault:fail_next(put, <<".fragment">>, timeout),
+
+    _ = start_writer(Config, #{epoch => 2}, #{fragment_target_size => 700}),
+    ?awaitMatch(
+        {#manifest{next_offset = 5, epochs = [{1, 4}]}, 2},
+        rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
+        10000
+    ),
+    ?assertEqual(1, stream_counter(Config, manifest_resolution_failures)).
+
 %% The new writer lost its whole log, so the manifest shares no chunk with it.
 %% The manifest is discarded, its objects are deleted, and tiering restarts from
 %% the new log's first offset.
@@ -1029,6 +1087,35 @@ fragment_files(Config, Offset) ->
      || F <- filelib:wildcard(Pattern),
         rabbitmq_stream_s3:fragment_key_offset(list_to_binary(F)) =:= Offset
     ].
+
+%% Write a one-record chunk to the stopped writer's log, in a new segment after
+%% the last one, which holds `SegmentChunks' chunks.
+append_in_new_segment(Config, Epoch, SegmentChunks) ->
+    WriterCfg = ?config(writer_cfg, Config),
+    Dir = filename:join(?config(osiris_dir, Config), maps:get(name, WriterCfg)),
+    %% A segment rolls before a write once it holds this many chunks.
+    ok = application:set_env(osiris, max_segment_size_chunks, SegmentChunks),
+    try
+        Log = osiris_log:init(#{
+            dir => Dir,
+            name => maps:get(name, WriterCfg),
+            epoch => Epoch,
+            shared => osiris_log_shared:new(),
+            readers_counter_fun => fun(_) -> ok end,
+            log_hooks => undefined,
+            options => #{}
+        }),
+        ok = osiris_log:close(osiris_log:write([<<"n">>], Log))
+    after
+        application:unset_env(osiris, max_segment_size_chunks)
+    end.
+
+delete_segment(Config, Offset) ->
+    WriterCfg = ?config(writer_cfg, Config),
+    Dir = filename:join(?config(osiris_dir, Config), maps:get(name, WriterCfg)),
+    Base = filename:join(Dir, io_lib:format("~20..0B", [Offset])),
+    ok = file:delete(Base ++ ".index"),
+    ok = file:delete(Base ++ ".segment").
 
 %% Cut the stopped writer's log after a chunk, as Osiris truncates a replica's
 %% log to the leader's timeline.

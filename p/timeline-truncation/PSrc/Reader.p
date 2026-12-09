@@ -11,8 +11,8 @@
    against the refreshed manifest's epoch history and fails if it is not on
    that timeline.
 
-   On a 404, the current code refreshes the manifest from the cache and skips
-   every fragment that starts at or below the missing one. With
+   On a 404, the code before reconciliation refreshed the manifest from the
+   cache and skipped every fragment that starts at or below the missing one. With
    `readerCheckOn404`, it instead checks that the last delivered chunk is on
    the refreshed manifest's timeline, fails if not, and otherwise continues at
    its position. With `readerCheckOnHandoff`, it checks the last delivered

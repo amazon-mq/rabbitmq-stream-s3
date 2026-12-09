@@ -42,8 +42,11 @@ any order.
 For a manifest that holds chunks, the result is the one `truncate_to/4` would
 reach for a replica's log holding the same chunks, with one exception. When the
 leader's log starts at the manifest's next offset, in the epoch of the
-manifest's last chunk, the manifest matches: Osiris would reset there, because
-the leader no longer holds the chunk that shows the overlap. Otherwise: the leader's epochs are
+manifest's last chunk or a later one, the manifest matches. Osiris would reset
+there, because the leader no longer holds the chunk that shows the overlap. But
+the remote tier only holds committed chunks, which every later leader holds, so
+the manifest is off the leader's timeline only after a quorum lost committed
+data, and a reset would delete the whole remote history. Otherwise: the leader's epochs are
 tried from the highest, and the first one whose last chunk is a manifest chunk
 in the same epoch is the common point. A manifest that ends in the leader's
 current epoch is a prefix of the leader's log, unless the leader's log no
@@ -81,7 +84,7 @@ reconcile(
     case LeaderRange of
         {LeaderFirst, LeaderLast} when LastChId >= LeaderFirst, LastChId =< LeaderLast ->
             %% The leader holds that chunk's offset, so it decides.
-            case on_timeline({LastE, LastChId}, LeaderEpochs) of
+            case on_timeline({LastE, LastChId}, lists:sort(LeaderEpochs)) of
                 true -> match;
                 false -> reset
             end;
@@ -96,13 +99,14 @@ reconcile(
 reconcile(#manifest{next_offset = N, epochs = Epochs} = Manifest, LeaderRange, LeaderEpochs) ->
     {LastE, _} = lists:last(Epochs),
     case {LeaderRange, lists:sort(LeaderEpochs)} of
-        {{N, _}, [{LastE, _} | _]} ->
+        {{N, _}, [{E, _} | _]} when E >= LastE ->
             %% The leader's log starts right after the manifest, in the epoch
-            %% of the manifest's last chunk. One writer wrote both, so the
-            %% manifest is a prefix of the leader's log. Osiris would reset a
-            %% replica's log here, because the leader no longer holds the chunk
-            %% that would show the overlap, but resetting the manifest would
-            %% discard history that is on the leader's timeline.
+            %% of the manifest's last chunk or a later one. The leader no
+            %% longer holds the chunk that would show the overlap, so Osiris
+            %% would reset a replica's log here. The manifest only holds
+            %% committed chunks, so it is on the leader's timeline unless a
+            %% quorum lost committed data, and resetting it would discard the
+            %% remote history.
             match;
         {_, Sorted} ->
             LeaderFirst =

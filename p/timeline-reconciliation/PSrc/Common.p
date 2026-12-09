@@ -112,6 +112,14 @@ fun DecideOsiris(hist: seq[Chunk], lf: int, m: Manifest): Verdict {
     return (outcome = RESET, cut = lf);
   }
 
+  /* The leader's log starts right after the manifest, in the epoch of the
+     manifest's last chunk or a later one. The leader no longer holds the chunk
+     that would show the overlap, but without the loss of committed data the
+     manifest is on its timeline, and resetting would discard that history. */
+  if (m.n == lf && lf < next && hist[lf].epoch >= m.chunks[sizeof(m.chunks) - 1].epoch) {
+    return (outcome = MATCH, cut = -1);
+  }
+
   eos = LastEpochChunkIds(hist, lf);
   i = 0;
   while (i < sizeof(eos)) {

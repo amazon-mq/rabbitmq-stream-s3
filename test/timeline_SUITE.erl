@@ -15,7 +15,7 @@ all() ->
         match_when_leader_holds_last_chunk,
         match_when_manifest_is_a_prefix_of_the_leader_epoch,
         reset_when_leader_log_starts_after_the_manifest,
-        match_when_leader_log_starts_at_next_offset_in_the_same_epoch,
+        match_when_leader_log_starts_at_next_offset,
         truncate_to_the_last_common_chunk,
         truncate_within_the_manifest_epoch,
         reset_when_the_common_chunk_is_below_first_offset,
@@ -92,12 +92,12 @@ reset_when_leader_log_starts_after_the_manifest(_Config) ->
     ?assertEqual(reset, reconcile(manifest(), {31, 49}, [{2, 35}, {3, 49}])).
 
 %% The leader no longer holds chunk 29, but its log starts at 30 in epoch 2,
-%% the epoch of chunk 29, so it continues the manifest.
-match_when_leader_log_starts_at_next_offset_in_the_same_epoch(_Config) ->
+%% the epoch of chunk 29, or a later one, so it continues the manifest.
+match_when_leader_log_starts_at_next_offset(_Config) ->
     ?assertEqual(match, reconcile(manifest(), {30, 49}, [{2, 35}, {3, 49}])),
-    %% In a later epoch, nothing shows that chunk 29 is on the leader's
-    %% timeline.
-    ?assertEqual(reset, reconcile(manifest(), {30, 49}, [{3, 49}])).
+    ?assertEqual(match, reconcile(manifest(), {30, 49}, [{3, 49}])),
+    %% A log that starts in an older epoch is on another timeline.
+    ?assertEqual(reset, reconcile(manifest(), {30, 49}, [{1, 49}])).
 
 %% Epoch 2 on the old leader wrote chunks [16, 30). The new leader only has
 %% epoch 1 up to 15, then its own epoch 3.
@@ -144,6 +144,11 @@ empty_manifest_with_history_follows_it(_Config) ->
     ?assertEqual(match, reconcile(M, {10, 29}, [{2, 29}])),
     %% The leader's chunk 29 is in another epoch.
     ?assertEqual(reset, reconcile(M, {20, 49}, [{1, 25}, {3, 49}])),
+    %% The leader's epochs in any order.
+    ?assertEqual(match, reconcile(M, {20, 49}, [{3, 49}, {2, 35}])),
+    %% The leader's log starts at chunk 29, which local retention keeps.
+    ?assertEqual(match, reconcile(M, {29, 49}, [{2, 35}, {3, 49}])),
+    ?assertEqual(reset, reconcile(M, {29, 49}, [{1, 29}, {3, 49}])),
     %% The leader no longer holds chunk 29: the position rule applies.
     ?assertEqual(match, reconcile(M, {30, 49}, [{2, 35}, {3, 49}])),
     %% Unless its log starts in an older epoch.
@@ -201,10 +206,12 @@ prop_agrees_with_osiris(Dir) ->
             {Kept, _} = osiris_log:overview(MDir),
             ok = file:del_dir_r(CaseDir),
             Expected = kept_range(Decision, MFirst, MNext, MChunks),
+            Contiguous = contiguous(MFirst, MNext, MChunks, LeaderRange, LeaderEpochs),
             Kind =
                 case Decision of
                     {truncate, _} -> truncate;
                     _ when MFirst =:= MNext -> {empty_manifest, Decision};
+                    _ when Contiguous =/= false -> {Contiguous, Decision};
                     _ -> Decision
                 end,
             collect(
@@ -215,14 +222,22 @@ prop_agrees_with_osiris(Dir) ->
                         "Decision ~w, kept by osiris ~w, expected ~w",
                         [Manifest, Leader, LeaderRange, LeaderEpochs, Decision, Kept, Expected]
                     ),
-                    %% Where the manifest ends right before the leader's log in
-                    %% the same epoch, Osiris resets and the decision matches.
-                    %% There the leader's timeline is the oracle.
-                    case contiguous(MFirst, MNext, MChunks, LeaderRange, LeaderEpochs) of
-                        true -> Decision =:= match;
-                        false -> Kept =:= Expected
-                    end andalso
-                        on_timeline(Decision, MFirst, MNext, MChunks, LChunks)
+                    %% Where the manifest ends right before the leader's log,
+                    %% Osiris resets and the decision matches. In the same
+                    %% epoch the leader's timeline is the oracle. In a later
+                    %% one nothing left shows the manifest's timeline: the
+                    %% generator's forks lose committed data, which is when it
+                    %% can be off the timeline.
+                    case Contiguous of
+                        same_epoch ->
+                            Decision =:= match andalso
+                                on_timeline(Decision, MFirst, MNext, MChunks, LChunks);
+                        later_epoch ->
+                            Decision =:= match;
+                        false ->
+                            Kept =:= Expected andalso
+                                on_timeline(Decision, MFirst, MNext, MChunks, LChunks)
+                    end
                 )
             )
         end
@@ -383,15 +398,16 @@ last_epoch_chunk_ids(Chunks) ->
         )
     ).
 
-%% Whether the manifest's chunks end right before the leader's log, in the epoch
-%% of the leader's first chunk.
+%% Whether the manifest's chunks end right before the leader's log, with the
+%% leader's first chunk in the epoch of the manifest's last chunk or a later one.
 contiguous(First, Next, _Timeline, _LeaderRange, _LeaderEpochs) when First =:= Next ->
     false;
 contiguous(First, Next, Timeline, LeaderRange, LeaderEpochs) ->
     #manifest{next_offset = N, epochs = Epochs} = manifest(First, Next, Timeline),
     {LastE, _} = lists:last(Epochs),
     case {LeaderRange, lists:sort(LeaderEpochs)} of
-        {{N, _}, [{LastE, _} | _]} -> true;
+        {{N, _}, [{LastE, _} | _]} -> same_epoch;
+        {{N, _}, [{E, _} | _]} when E > LastE -> later_epoch;
         _ -> false
     end.
 

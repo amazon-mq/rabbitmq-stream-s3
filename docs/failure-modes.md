@@ -134,7 +134,7 @@ at 0 (manifest epochs [...], leader epochs [])
 **Detection.**
 
 - `rabbitmq_stream_s3_log_reader` counter `resolve_failed_closed` counts attaches that failed closed during the window; a burst right after a restart is expected, a sustained rate is not.
-- `rabbitmq_stream_s3_replica_reader` counter `manifest_resolution_failures` increments when resolution itself cannot complete (S3 or metadata store unavailable), which is what keeps rows pending.
+- `rabbitmq_stream_s3_replica_reader` counter `manifest_resolution_failures` increments when resolution itself cannot complete (S3 or metadata store unavailable), which is what keeps rows pending. It also increments when reconciling the resolved manifest with the leader's log fails and is retried, so a stream stuck in reconciliation shows here too.
 - Logs: `Failing reader setup closed for stream <stream_id>` (INFO, expected during the window); `Reconciliation: re-seeding the local manifest cache` (the reconciler healing a row that resolution could not seed, for example after a manifest_replica crash).
 
 **Mitigation.** None needed in the normal case; the window is milliseconds. If consumers fail closed for longer, manifest resolution is stuck: check S3 reachability and the metadata store, exactly as for an S3 outage.
@@ -147,7 +147,7 @@ at 0 (manifest epochs [...], leader epochs [])
 
 **Trigger.** Local retention deletes a segment the replica reader has not yet uploaded. Most likely during an S3 outage or when local retention is aggressive relative to throughput.
 
-**Impact assessment.** The deleted offsets will never exist in the remote tier. A gap forms. Consumers requesting an offset inside the gap are repositioned to the next available offset (same behavior as a vanilla stream past its retention horizon).
+**Impact assessment.** The deleted offsets will never exist in the remote tier. The manifest must stay contiguous, so the recovery also discards everything the remote tier held below the gap, and GC deletes it: the stream's whole remote history, not just the gap. Consumers requesting an offset below the new floor are repositioned to the next available offset (same behavior as a vanilla stream past its retention horizon).
 
 **Detection.**
 

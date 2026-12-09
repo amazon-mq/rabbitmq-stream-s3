@@ -1281,7 +1281,10 @@ next_fragment_404_refresh_reuses_the_peek(_Config) ->
     {S2, _} = fail(S1, 100, not_found),
     S3 = serve_all(S2, 0),
     {_S4, E} = read(S3, ?SEGMENT_HEADER_B + 500, 50),
-    ?assertEqual([{refresh_iterator, 100}], [Eff || {refresh_iterator, _} = Eff <- E]),
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 100}}], [
+        Eff
+     || {refresh_iterator, _} = Eff <- E
+    ]),
     ?assertEqual(1, counters:get(Fetches, 1)).
 
 placement_pass_does_not_look_ahead(_Config) ->
@@ -1658,7 +1661,7 @@ next_fragment_404_triggers_refresh_iterator(_Config) ->
     {_S3, Effects} = rabbitmq_stream_s3_remote_reader_core:step(
         S2, {read, 208, 50, chunk_boundary}
     ),
-    ?assertMatch([{refresh_iterator, 100}], Effects).
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 100}}], Effects).
 
 stale_404_for_a_left_behind_fragment_keeps_the_prefetch(_Config) ->
     %% A 404 says something about the prefetch only if it is the prefetched
@@ -1715,7 +1718,10 @@ not_found_beyond_the_nearest_prefetch_truncates_there(_Config) ->
     %% Reading past 100 is where the hole is met, and the iterator is refreshed
     %% past the fragment that actually 404'd.
     {_S6, E6} = read(S5, ?SEGMENT_HEADER_B + 200, 50),
-    ?assertEqual([{refresh_iterator, 200}], [E || {refresh_iterator, _} = E <- E6]).
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 200}}], [
+        E
+     || {refresh_iterator, _} = E <- E6
+    ]).
 
 prefetch_404_full_recovery(_Config) ->
     %% Full cycle: prefetch of next fragment returns 404, consumer reads past
@@ -1734,7 +1740,7 @@ prefetch_404_full_recovery(_Config) ->
     {S3, E1} = rabbitmq_stream_s3_remote_reader_core:step(
         S2, {read, 208, 50, chunk_boundary}
     ),
-    ?assertMatch([{refresh_iterator, 100}], E1),
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 100}}], E1),
     %% Shell provides a refreshed iterator starting at fragment 200.
     RefreshedManifest = build_manifest([{200, 300, 44}]),
     GetGroupFun = fun(_) -> {error, not_found} end,
@@ -1944,7 +1950,10 @@ deadline_expired_keeps_a_404_next_fragment(_Config) ->
     %% re-fetching the fragment that is known to be gone.
     {_S5, E5} = read(S4, ?SEGMENT_HEADER_B + 2000, 100),
     ?assertEqual([], [F || {start_request, _, _, _, F} <- E5, F =:= 100]),
-    ?assertMatch([{refresh_iterator, 100}], [E || {refresh_iterator, _} = E <- E5]).
+    ?assertMatch([{refresh_iterator, #fragment_ref{offset = 100}}], [
+        E
+     || {refresh_iterator, _} = E <- E5
+    ]).
 
 iterator_refresh_cancels_the_retry_timers(_Config) ->
     %% Refreshing the iterator rebuilds the core state from scratch, which

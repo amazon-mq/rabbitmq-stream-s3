@@ -22,11 +22,12 @@ Out of scope: fragments, groups and S3 objects (the manifest is a sequence of ch
 ### Decisions (`PSrc/Common.p`)
 
 - `OSIRIS`, the design. The result is `MATCH`, `TRUNCATE` to the last common chunk, or `RESET` to the leader's local floor. `truncate_to/4` either finds a common chunk or deletes the whole log, so there is no "cannot decide" result
-- `PREV_EMPTY`, the current `start_reading0/1`: open at `next_offset` with `empty` as the previous epoch and chunk, reset when `next_offset` is outside the local range, and retry when the local log is empty
+- `PREV_EMPTY`, `start_reading0/1` before reconciliation: open at `next_offset` with `empty` as the previous epoch and chunk, reset when `next_offset` is outside the local range, and retry when the local log is empty
 
 ### Monitors (`PSpec/`)
 
-- `Agreement`: every manifest a reader commits holds only chunks on the timeline of its epoch's leader
+- `Agreement`: every manifest a reader commits holds only chunks on the timeline of its epoch's leader. A manifest kept whole because the leader's log starts at its next offset is not judged: nothing left shows its timeline, and it is off the timeline only after the loss of committed data
+- `BoundaryWitness`: fails when a reconciliation keeps a manifest ending where the leader's log starts in a later epoch, to show that rule is exercised
 - `NoExtraLoss`: reconciliation removes a chunk only if it is not on the leader's timeline, or, for a reset, if it is below the leader's local log
 - `LeaderTrimSafety`: manifest-driven local retention trims a leader chunk only if the manifest holds that chunk, or held it before remote retention removed it
 - `OnlyMatch`: without faults, every reconciliation is a `MATCH`
@@ -52,6 +53,7 @@ Out of scope: fragments, groups and S3 objects (the manifest is a sequence of ch
 | `tcNoFaultsOnlyMatch` | holds: no faults, every reconciliation is a `MATCH` |
 | `tcRetentionGate` | holds: the scripted wipe followed by local retention, with the gate |
 | `tcFence` | holds: the scripted stale commit, with the fencing write |
+| `tcBoundaryMatch` | holds: no faults, and user retention trims the new leader's log to the manifest's next offset |
 | `tcUploadUncommitted` | fails: `OnlyMatch violated` (TRUNCATE or RESET, depending on the schedule) |
 | `tcPrevEmpty` | fails: `Agreement violated` |
 | `tcPrevEmptyOverDelete` | fails: `NoExtraLoss violated` |
@@ -62,6 +64,7 @@ Out of scope: fragments, groups and S3 objects (the manifest is a sequence of ch
 | `tcReachTruncateWipe` | fails: `Witness: reconciliation reached outcome TRUNCATE and removed ...` |
 | `tcReachResetWipe` | fails: `Witness: reconciliation reached outcome RESET and removed ...` |
 | `tcReachResetBelowFloor` | fails: `Witness: reconciliation reached outcome RESET and removed ...` |
+| `tcReachBoundaryMatch` | fails: `Witness: reconciliation kept a manifest ending at ...` |
 
 Without a script, `tcDesign` reaches a truncation only about once in 17,000 schedules, so it mostly checks matches and resets. The `tcDesign*` runs with a script cover truncation and the reset below the first offset. Each shares its driver with a reachability witness, which shows that the outcome is reached under that script.
 

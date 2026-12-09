@@ -137,10 +137,10 @@ returned by the functional core module.
     {manifests_resolved, ?C_MANIFESTS_RESOLVED, counter,
         "Number of times a non-empty manifest was resolved on startup"},
     {manifests_resolved_empty, ?C_MANIFESTS_RESOLVED_EMPTY, counter,
-        "Number of times a genuinely empty manifest was resolved on startup (a new "
-        "stream, or one whose metadata node exists but that has not persisted a "
-        "manifest). A transient resolution failure no longer counts here: it retries "
-        "instead, see manifest_resolution_failures"},
+        "Number of times an empty manifest was resolved on startup: a new stream, one "
+        "whose metadata node exists but that has not persisted a manifest, or one whose "
+        "manifest reconciliation reset. A transient resolution failure does not count "
+        "here: it retries instead, see manifest_resolution_failures"},
     {fragments_deleted, ?C_FRAGMENTS_DELETED, counter,
         "Number of fragment objects deleted by remote tier retention"},
     {groups_deleted, ?C_GROUPS_DELETED, counter,
@@ -169,9 +169,10 @@ returned by the functional core module.
         "Number of remote tier retention evaluations that failed (crashed or timed "
         "out). Distinct from evaluations that ran and found nothing to remove."},
     {manifest_resolution_failures, ?C_MANIFEST_RESOLUTION_FAILURES, counter,
-        "Number of times manifest resolution could not reach the metadata store or "
-        "object store and scheduled a retry, rather than treating the remote tier as "
-        "empty. A sustained non-zero rate means a stream cannot start tiering."},
+        "Number of times manifest resolution, reconciliation with the leader's log, or "
+        "opening the leader's log after it failed and scheduled a retry, rather than "
+        "treating the remote tier as empty. A sustained non-zero rate means a stream "
+        "cannot start tiering."},
     {transfer_retries, ?C_TRANSFER_RETRIES, counter,
         "Fragment upload retries scheduled (both transient and non-transient errors). "
         "A sustained non-zero rate means uploads are not succeeding on the first try."},
@@ -1507,6 +1508,7 @@ reconcile_and_start(
                         "retrying",
                         [StreamId, Reason]
                     ),
+                    inc(State0, ?C_MANIFEST_RESOLUTION_FAILURES, 1),
                     erlang:send_after(1000, self(), retry_resolve),
                     State0
             end;
@@ -1517,6 +1519,7 @@ reconcile_and_start(
             ?LOG_WARNING(
                 "~ts could not read the leader's log overview (~p); retrying", [StreamId, Reason]
             ),
+            inc(State0, ?C_MANIFEST_RESOLUTION_FAILURES, 1),
             erlang:send_after(1000, self(), retry_resolve),
             State0
     end.
@@ -1565,8 +1568,10 @@ plan({truncate, ChunkId}, Manifest, _LeaderRange, #state{cfg = #cfg{stream = Str
                 created => Created,
                 old => Manifest
             }};
-        {error, _} = Err ->
-            Err
+        {error, Reason, Created} ->
+            %% No manifest references what the failed truncation wrote.
+            ok = delete_refs(StreamId, Created),
+            {error, Reason}
     end;
 plan(
     reset,
@@ -1644,11 +1649,17 @@ truncation_io(StreamId) ->
         end,
         write_prefix => fun(#fragment_ref{offset = Offset} = Ref, Length, IndexRecords) ->
             Key = rabbitmq_stream_s3:fragment_key(StreamId, Ref),
+            %% The prefix can be a whole fragment, so give it an upload's time
+            %% rather than the default for small requests.
+            Opts = #{timeout => rabbitmq_stream_s3_config:segment_upload_timeout()},
             maybe
-                {ok, Prefix} ?= rabbitmq_stream_s3_api:get_range(Key, {0, Length - 1}),
+                {ok, Prefix} ?= rabbitmq_stream_s3_api:get_range(Key, {0, Length - 1}, Opts),
                 Uid = rabbitmq_stream_s3:uid(),
                 NewKey = rabbitmq_stream_s3:fragment_key(StreamId, Offset, Uid),
-                ok ?= rabbitmq_stream_s3_api:put(NewKey, <<Prefix/binary, IndexRecords/binary>>),
+                ok ?=
+                    rabbitmq_stream_s3_api:put(
+                        NewKey, <<Prefix/binary, IndexRecords/binary>>, Opts
+                    ),
                 {ok, Uid}
             end
         end,
@@ -1750,6 +1761,7 @@ commit_failed(Reason, _Old, #state{cfg = #cfg{stream = StreamId}} = State) ->
         "~ts could not commit its reconciled manifest (~p); retrying",
         [StreamId, Reason]
     ),
+    inc(State, ?C_MANIFEST_RESOLUTION_FAILURES, 1),
     erlang:send_after(1000, self(), retry_resolve),
     State.
 
@@ -1765,8 +1777,8 @@ on_reconciled(
 ) ->
     ?LOG_WARNING(
         "~ts remote tier diverged from the leader's timeline: truncated the manifest's "
-        "next offset from ~b to ~b and deleting ~b objects (manifest epochs ~w, leader "
-        "epochs ~w)",
+        "next offset from ~b to ~b, deleting the ~b objects it no longer references "
+        "(manifest epochs ~w, leader epochs ~w)",
         [StreamId, OldNext, NewNext, length(Deletions), OldEpochs, LeaderEpochs]
     ),
     inc(State, ?C_TIMELINE_TRUNCATIONS, 1),
@@ -1907,6 +1919,7 @@ start_reading0(
                 "Failed to open data reader for stream ~ts: ~p",
                 [StreamId, Reason]
             ),
+            inc(State1, ?C_MANIFEST_RESOLUTION_FAILURES, 1),
             erlang:send_after(1000, self(), retry_resolve),
             reset_for_recovery(State1)
     catch

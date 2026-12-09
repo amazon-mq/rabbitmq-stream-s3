@@ -265,7 +265,7 @@ The root records, for each epoch, the ID of the last chunk the manifest holds in
 - `{truncate, ChunkId}`: the chunks up to and including `ChunkId` are on the leader's timeline, and the chunks after it are not
 - `reset`: no chunk in the manifest is on the leader's timeline
 
-One case departs from Osiris: when the leader's log starts at the manifest's `next_offset`, in the epoch of the manifest's last chunk, the manifest matches, because one writer wrote both and the manifest is a prefix of the leader's log. Osiris resets a replica's log there, because the leader no longer holds the chunk that shows the overlap.
+One case departs from Osiris: when the leader's log starts at the manifest's `next_offset`, in the epoch of the manifest's last chunk or a later one, the manifest matches. Osiris resets a replica's log there, because the leader no longer holds the chunk that shows the overlap. The remote tier only holds committed chunks, which every later leader holds, so the manifest is off the leader's timeline only after a quorum lost committed data, and a reset would delete the whole remote history. A log that starts in an older epoch is on another timeline, and the manifest resets.
 
 A manifest that holds no chunk can keep the history of the chunks retention or a reset removed, and the last of them ends at `next_offset`. When the leader's log holds that chunk's offset, the manifest matches if the chunk is on the leader's timeline and resets otherwise. Without that, it matches when its `next_offset` is the leader's first or next offset, unless the leader's log starts in an epoch older than the history's last, and resets otherwise, because another offset may not be a chunk boundary on the leader's timeline. The replica reader calls `reconcile/3` when it starts (see [Resolving the manifest](#resolving-the-manifest)).
 
@@ -279,7 +279,7 @@ When a writer starts up for a stream, the remote replica reader downloads the ma
 
 The reader then commits the result in its own epoch, even after a `match`, so that a deposed reader's commit that was in flight during the election cannot land after it. Only after that commit does the manifest reach this node's cache and the replicas, and the dropped and replaced objects are deleted. A stream that never committed a manifest is not committed here, because a root written before the first fragment would precede the stream's anchor.
 
-A truncation is logged at WARNING with both epoch histories and counted by `timeline_truncations`. A reset that shares no chunk is logged at WARNING and counted by `remote_tier_ahead_recoveries`, and a local-ahead reset is logged at INFO and counted by `local_log_ahead_recoveries`.
+A truncation is logged at WARNING with both epoch histories and counted by `timeline_truncations`. A reset that shares no chunk is logged at WARNING and counted by `remote_tier_ahead_recoveries`, and a local-ahead reset is logged at INFO and counted by `local_log_ahead_recoveries`. A local-ahead reset follows user retention trimming the leader's log past the manifest's next offset, or a leader whose log starts at that offset in an older epoch.
 
 ## Concurrency control
 
