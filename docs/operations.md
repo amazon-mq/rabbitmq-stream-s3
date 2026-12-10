@@ -138,7 +138,7 @@ stream_s3.bucket_check.interval = 300000
 
 ### Automatic garbage collection
 
-Garbage collection reclaims dangling S3 objects (see [Garbage collection](#garbage-collection)). It can run automatically on an interval in addition to the on-demand `stream_s3_gc` CLI command. Automatic GC is off by default: a full sweep is a bucket-wide `LIST` plus one strongly-consistent metadata read per stream, and the objects it reclaims (a straggler left by the deletion race and its tombstone) are not urgent.
+Garbage collection reclaims dangling S3 objects (see [Garbage collection](#garbage-collection)). It can run automatically on an interval in addition to the on-demand `stream_s3_gc` CLI command. Automatic GC is off by default: a full sweep lists every object under `rabbitmq/stream/` and makes strongly-consistent metadata reads, and the objects it reclaims (for example a straggler from an upload that completes after a stream's deletion sweep, or objects a deletion could not remove) are not urgent.
 
 Each node runs its own timer, but a non-blocking cluster-wide lock ensures only one node sweeps per round, so a larger cluster does not multiply the sweep cost. There is no fixed leader; the sweep survives the loss of any node.
 

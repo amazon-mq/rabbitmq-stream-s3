@@ -8,14 +8,14 @@ Periodically triggers a cross-stream garbage collection sweep.
 `rabbitmq_stream_s3_gc:run/1` is otherwise only invoked on demand via the
 `rabbitmq-streams stream_s3_gc` CLI command (and the per-stream `run_stream/2`
 path the replica reader uses after a manifest reset). Without a periodic trigger,
-a straggler object left by the deletion race (an upload that completes after the
-one-shot deletion sweep) and its tombstone persist until an operator runs GC by
-hand.
+orphaned objects persist until an operator runs GC by hand, for example a
+straggler from an upload that completes after a stream's one-shot deletion sweep,
+or objects a deletion could not remove.
 
-This server runs a sweep on a timer to make straggler reclamation and tombstone
-cleanup self-healing. A full sweep is a bucket-wide LIST plus one
-strongly-consistent metadata read per stream, so it is off by default and runs on
-a conservative interval when enabled.
+This server runs a sweep on a timer to make that reclamation self-healing. A full
+sweep lists every object under `rabbitmq/stream/` and makes strongly-consistent
+metadata reads, so it is off by default and runs on a conservative interval when
+enabled.
 
 The sweep runs in `delete` mode by default. It can instead be configured to run
 in `dry_run` mode, which only identifies and logs dangling objects without

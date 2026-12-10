@@ -21,7 +21,7 @@
 - `content-verification` - publish a bounded amount (below `max-length-bytes` so no retention fires), then have each `--replay-consumers` consumer independently replay `first()`..tail and verify per-consumer content with no gaps or duplicates; the reference implementation of the fan-out pattern (see README)
   - `--max-length-bytes` must exceed the peak un-uploaded backlog (issue #233)
 - `stream-deletion` - publish until S3 is populated, delete the stream, verify all S3 objects removed by Khepri trigger
-  - Found bug #196: one dangling fragment from in-flight upload consistently remains after deletion
+  - An upload that completes after the deletion sweep leaves objects that only a GC sweep in `delete` mode reclaims. Automatic GC is off by default, and when enabled its first sweep runs one `stream_s3.gc.interval` (24 hours by default) after the plugin starts, so the test fails after `DELETE_TIMEOUT` unless a sweep in `delete` mode (`rabbitmq-streams stream_s3_gc --mode delete`) runs after the straggler lands and its deletions finish within the timeout (#196)
 - `cleanup` - delete all streams, close connections, optionally clean S3 bucket
 
 ## Remaining test commands
