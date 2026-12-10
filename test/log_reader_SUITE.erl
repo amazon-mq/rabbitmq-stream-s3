@@ -74,6 +74,7 @@ groups() ->
             local_to_remote_transition_fails_closed,
             read_through_group,
             read_detects_crc_corruption,
+            send_file_detects_crc_corruption,
             offset_spec_at_tier_boundary,
             remote_reader_restart_self_heals,
             become_local_stops_remote_reader,
@@ -873,6 +874,7 @@ read_detects_crc_corruption(Config) ->
 
     %% Corrupt the first fragment file on disk.
     corrupt_first_fragment(Config),
+    Failures0 = crc_validation_failures(),
 
     %% Reading should fail with CRC validation error.
     Log = capture_log(#{level => error}, fun() ->
@@ -883,7 +885,40 @@ read_detects_crc_corruption(Config) ->
             read_all(Reader0)
         )
     end),
-    ?assertMatch({_, _}, binary:match(Log, <<"CRC validation failure">>)).
+    ?assertMatch({_, _}, binary:match(Log, <<"CRC validation failure">>)),
+    ?assertEqual(Failures0 + 1, crc_validation_failures()).
+
+send_file_detects_crc_corruption(Config) ->
+    %% The same check on the send_file path, which the stream protocol uses.
+    Writer = start_writer(Config, #{fragment_target_size => 1000}),
+    write_sequential(Writer, 50, 5),
+    ReaderCfg0 = reader_config(Writer, Config),
+    ReaderCfg = ReaderCfg0#{verify_crc_on_read => true},
+    #{shared := Shared} = ReaderCfg,
+    ?awaitMatch([S] when S > 0, list_segment_offsets(Config), 1000),
+    ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
+    corrupt_first_fragment(Config),
+    Failures0 = crc_validation_failures(),
+    {Server, Client} = tcp_pair(),
+    try
+        Log = capture_log(#{level => error}, fun() ->
+            {ok, Reader} = rabbitmq_stream_s3_log_reader:init_offset_reader(first, ReaderCfg),
+            ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader)),
+            ?assertExit({crc_validation_failure, _}, send_all(Server, Reader))
+        end),
+        %% The corrupt chunk is the first one, and it must not reach the socket.
+        ?assertEqual({ok, 0}, sent_bytes(Server)),
+        ?assertMatch({_, _}, binary:match(Log, <<"CRC validation failure">>)),
+        ?assertEqual(Failures0 + 1, crc_validation_failures())
+    after
+        gen_tcp:close(Server),
+        gen_tcp:close(Client)
+    end.
+
+crc_validation_failures() ->
+    maps:get(
+        crc_validation_failures, seshat:counters(rabbitmq_stream_s3, rabbitmq_stream_s3_log_reader)
+    ).
 
 offset_spec_at_tier_boundary(Config) ->
     %% Tests offset spec resolution at the exact boundary between tiers.

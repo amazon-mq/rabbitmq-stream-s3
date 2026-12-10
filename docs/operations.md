@@ -272,7 +272,7 @@ All five are read when a reader starts, which is when a consumer begins reading 
 stream_s3.verify_crc_on_read = false
 ```
 
-Osiris does not validate CRC when sending chunk data to consumers via `send_file` or the chunk iterator. The CRC in each chunk header is validated on the write path (when replicas accept chunks) and during `read_chunk/1`, but not on the streaming read paths used for consumer delivery. This setting adds validation on the remote read path where data has traversed an additional network hop (S3) beyond the original replication.
+Osiris does not validate CRC when sending chunk data to consumers via `send_file` or the chunk iterator. The CRC in each chunk header is validated on the write path (when replicas accept chunks) and during `read_chunk/1`, but not on the streaming read paths used for consumer delivery. This setting adds validation on the remote read path where data has traversed an additional network hop (S3) beyond the original replication. A chunk that fails the check is logged at error level and counted in `rabbitmq_stream_s3_crc_validation_failures`, and the reading process exits, which closes the consumer's connection.
 
 ### Conditional writes
 
@@ -572,6 +572,7 @@ Owned by `rabbitmq_stream_s3_log_reader`.
 | `rabbitmq_stream_s3_remote_reader_restart`             | counter | Remote tier readers restarted after an unexpected exit            |
 | `rabbitmq_stream_s3_resolve_failed_closed`             | counter | Offset spec resolutions failed closed on a pending (unresolved) manifest |
 | `rabbitmq_stream_s3_remote_tier_gaps`                  | counter | Consumers closed because the next remote fragment did not start where the last chunk they read ended, and retention does not explain it. Any increase is a bug or lost data |
+| `rabbitmq_stream_s3_crc_validation_failures`           | counter | Remote tier chunk reads that failed CRC validation; only counted when `verify_crc_on_read` is enabled |
 
 ### Remote reader (per-node)
 
