@@ -129,13 +129,16 @@ setup() ->
     ),
     ok.
 
-%% TODO: contribute this type to Khepri?
--type sproc_props() :: #{
-    on_action := [create | update | delete],
-    path := khepri_path:native_path()
-}.
+%% Khepri 0.18 passes the event props map directly. Khepri 0.19 wraps it in a
+%% `#khepri_trigger{}` record, matched here as a tuple because the record is not
+%% defined in 0.18.
+-type sproc_arg() ::
+    #{path := khepri_path:native_path(), _ => _}
+    | {khepri_trigger, tree, khepri:store_id(), khepri:trigger_id(), map(), map()}.
 
--spec handle_queue_deletion(sproc_props()) -> ok.
+-spec handle_queue_deletion(sproc_arg()) -> ok.
+handle_queue_deletion({khepri_trigger, tree, _StoreId, _TriggerId, Event, _Action}) ->
+    handle_queue_deletion(Event);
 handle_queue_deletion(#{path := ?PATH(StreamId)}) ->
     counters:add(counter(), ?C_SPROC_TRIGGERS, 1),
     %% NOTE: A Khepri trigger executes its stored procedures on the current
