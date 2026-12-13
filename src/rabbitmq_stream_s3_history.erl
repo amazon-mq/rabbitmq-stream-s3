@@ -37,7 +37,7 @@ fragment or group in the root. An empty manifest has none, and its
 `first_offset` stands in for it, because every entry appended later starts at
 or after it.
 """.
--spec first_entry(#manifest{}) -> osiris:offset().
+-spec first_entry(#manifest{}) -> rabbitmq_stream_s3:offset().
 first_entry(#manifest{entries = ?ENTRY(Offset, _FirstTs, _LastTs, _Kind, _Size, _Uid, _Rest)}) ->
     Offset;
 first_entry(#manifest{first_offset = FirstOffset}) ->
@@ -50,7 +50,7 @@ a history is the oldest kept root. A root a reset installed is added to the
 kept resets.
 """.
 -spec on_commit(
-    #manifest_history{} | undefined, osiris:offset(), #manifest_ref{}, boolean()
+    #manifest_history{} | undefined, rabbitmq_stream_s3:offset(), #manifest_ref{}, boolean()
 ) -> #manifest_history{}.
 on_commit(undefined, FirstEntry, Self, Reset) ->
     with_bound(
@@ -74,7 +74,10 @@ that expired. A reset whose root expired leaves the history. The bound only
 rises: `FirstEntry` is the first entry of the current root.
 """.
 -spec expire(
-    #manifest_history{}, {#manifest_ref{}, osiris:offset()}, [#manifest_ref{}], osiris:offset()
+    #manifest_history{},
+    {#manifest_ref{}, rabbitmq_stream_s3:offset()},
+    [#manifest_ref{}],
+    rabbitmq_stream_s3:offset()
 ) -> #manifest_history{}.
 expire(#manifest_history{resets = Resets0} = History, {Oldest, OldestFirst}, Expired, FirstEntry) ->
     Resets = [Reset || {_F, Ref} = Reset <- Resets0, not lists:member(Ref, Expired)],
@@ -84,7 +87,7 @@ expire(#manifest_history{resets = Resets0} = History, {Oldest, OldestFirst}, Exp
     ).
 
 -doc "The offset GC deletes no group object at or above.".
--spec bound(#manifest_history{}) -> osiris:offset().
+-spec bound(#manifest_history{}) -> rabbitmq_stream_s3:offset().
 bound(#manifest_history{first = First}) ->
     First.
 

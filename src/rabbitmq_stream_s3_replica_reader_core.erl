@@ -44,7 +44,7 @@ testable without mocks or timing.
 -record(cfg, {
     stream :: stream_id(),
     dir :: directory(),
-    epoch :: non_neg_integer(),
+    epoch :: rabbitmq_stream_s3:epoch(),
     reference :: term(),
     persist_threshold :: non_neg_integer(),
     persist_interval_ms :: non_neg_integer(),
@@ -73,7 +73,7 @@ testable without mocks or timing.
     %% Edits computed at persist start time, used for broadcast on completion.
     persisting_edits = [] :: [#edit{}],
     %% Callers blocked on await_offset.
-    waiters :: [{osiris:offset(), gen_server:from()}],
+    waiters :: [{rabbitmq_stream_s3:offset(), gen_server:from()}],
     %% Whether a group upload is currently in flight.
     rebalance_in_flight = false :: boolean(),
     %% Whether a retention evaluation is currently in flight (async group download).
@@ -105,7 +105,7 @@ testable without mocks or timing.
     | {upload_group, stream_id(), rabbitmq_stream_s3:kind(), binary(), non_neg_integer(),
         non_neg_integer()}
     | {start_retention_eval, stream_id(), directory()}
-    | {update_range, osiris:offset(), osiris:offset()}
+    | {update_range, rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()}
     | {broadcast, stream_id(), [#edit{}]}
     | {evaluate_retention, stream_id(), directory()}
     | {reply_waiters, [{gen_server:from(), ok}]}
@@ -482,7 +482,7 @@ tick(
 tick(_Now, State) ->
     {State, []}.
 
--spec await_offset(osiris:offset(), gen_server:from(), state()) ->
+-spec await_offset(rabbitmq_stream_s3:offset(), gen_server:from(), state()) ->
     {state(), [core_effect()]}.
 await_offset(Offset, From, #state{last_persisted_manifest = Committed} = State) ->
     case Committed#manifest.next_offset >= Offset of
@@ -493,7 +493,7 @@ await_offset(Offset, From, #state{last_persisted_manifest = Committed} = State) 
     end.
 
 -doc "The `await_offset` callers waiting on this core, oldest first.".
--spec waiters(state()) -> [{osiris:offset(), gen_server:from()}].
+-spec waiters(state()) -> [{rabbitmq_stream_s3:offset(), gen_server:from()}].
 waiters(#state{waiters = Waiters}) ->
     lists:reverse(Waiters).
 
@@ -911,7 +911,7 @@ get_meta_from_queue(Ref, [_ | Rest]) -> get_meta_from_queue(Ref, Rest).
 %% range that was never made durable in S3, producing a silent, permanent
 %% hole in the stream (issue #206). Fail loudly instead: on restart the
 %% reader re-resolves the durable manifest rather than recording the gap.
--spec assert_contiguous(osiris:offset(), osiris:offset()) -> ok.
+-spec assert_contiguous(rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()) -> ok.
 assert_contiguous(NextOffset, NextOffset) ->
     ok;
 assert_contiguous(NextOffset, FragmentFirstOffset) ->

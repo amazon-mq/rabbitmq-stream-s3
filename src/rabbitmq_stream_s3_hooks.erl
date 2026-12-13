@@ -498,7 +498,8 @@ member in an older epoch, for example on a partitioned node, trims against
 that epoch's manifest, which matches its log.
 """.
 -spec local_retention_fun(
-    stream_id(), osiris:epoch() | undefined | fun(() -> osiris:epoch() | undefined)
+    stream_id(),
+    rabbitmq_stream_s3:epoch() | undefined | fun(() -> rabbitmq_stream_s3:epoch() | undefined)
 ) ->
     fun(([filename()]) -> {[filename()], [filename()]}).
 local_retention_fun(StreamId, EpochFun) when is_function(EpochFun, 0) ->
@@ -515,7 +516,7 @@ local_retention_fun(StreamId, Epoch) ->
         end
     end.
 
--spec eval_local_retention(IdxFiles :: [filename()], osiris:offset()) ->
+-spec eval_local_retention(IdxFiles :: [filename()], rabbitmq_stream_s3:offset()) ->
     {ToDelete :: [filename()], ToKeep :: [filename(), ...]}.
 eval_local_retention(IdxFiles, NextTieredOffset) ->
     %% Always keep the current active segment no matter what the last tiered

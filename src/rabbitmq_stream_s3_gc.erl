@@ -71,7 +71,7 @@ anchor absent and reap it.
 %% anchor_absent/1) hand these to pure decision functions, so every guard is a
 %% total function of read results, testable without a live db or replica cache.
 -type consistent_result() :: {ok, rabbitmq_stream_s3_db:entry()} | {error, term()}.
--type cache_result() :: {#manifest{}, osiris:epoch() | undefined} | undefined.
+-type cache_result() :: {#manifest{}, rabbitmq_stream_s3:epoch() | undefined} | undefined.
 
 -export_type([mode/0, config/0, finding/0]).
 
@@ -265,7 +265,7 @@ still_dangling_decision(#{stream_id := StreamId}, {error, Reason}, _CacheResult)
     ),
     false.
 
--spec cache_epoch(cache_result()) -> osiris:epoch() | undefined.
+-spec cache_epoch(cache_result()) -> rabbitmq_stream_s3:epoch() | undefined.
 cache_epoch({#manifest{}, Epoch}) ->
     Epoch;
 cache_epoch(undefined) ->
@@ -387,7 +387,7 @@ stream_lookup_decision(StreamId, {error, Reason}, _CacheResult, _Config, _AllowE
     ),
     skip.
 
--spec stream_lookup_from_cache(stream_id(), osiris:epoch(), cache_result(), boolean()) ->
+-spec stream_lookup_from_cache(stream_id(), rabbitmq_stream_s3:epoch(), cache_result(), boolean()) ->
     {ok, map()} | skip.
 stream_lookup_from_cache(_StreamId, _CommittedEpoch, {#manifest{entries = <<>>}, _}, false) ->
     %% Cross-stream sweep: empty manifest, nothing in the remote tier to compare
@@ -412,7 +412,9 @@ stream_lookup_from_cache(_StreamId, _CommittedEpoch, undefined, _AllowEmpty) ->
 %% the offset/epoch heuristics, it records the leading group's object key (the
 %% one group below first_offset that may still be referenced) and a skip-groups
 %% flag for the conservative multi-level case. See leading_group_info/2.
--spec lookup_entry(stream_id(), osiris:epoch(), osiris:offset(), #manifest{}) -> map().
+-spec lookup_entry(
+    stream_id(), rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset(), #manifest{}
+) -> map().
 lookup_entry(StreamId, Epoch, FirstOffset, Manifest) ->
     {ReferencedGroupKey, SkipGroups} = leading_group_info(StreamId, Manifest),
     #{
@@ -426,7 +428,7 @@ lookup_entry(StreamId, Epoch, FirstOffset, Manifest) ->
 %% When old roots are kept, the bound GC deletes no group at or above, from the
 %% manifest's history; see rabbitmq_stream_s3_history. The roots themselves are
 %% left to the writer's root reaper.
--spec history_bound(#manifest{}) -> osiris:offset() | undefined.
+-spec history_bound(#manifest{}) -> rabbitmq_stream_s3:offset() | undefined.
 history_bound(#manifest{history = #manifest_history{} = History}) ->
     rabbitmq_stream_s3_history:bound(History);
 history_bound(#manifest{}) ->
@@ -635,9 +637,9 @@ classify_group(StreamId, Key, _Info) ->
 %% Group keys:   rabbitmq/stream/<StreamId>/metadata/<offset>.<uid>.<kind>
 %% Manifest keys: rabbitmq/stream/<StreamId>/metadata/root.<revision>.<epoch>.<uid>.manifest
 -spec parse_key(rabbitmq_stream_s3:key()) ->
-    {data, stream_id(), osiris:offset()}
-    | {group, stream_id(), osiris:offset()}
-    | {manifest, stream_id(), osiris:epoch()}
+    {data, stream_id(), rabbitmq_stream_s3:offset()}
+    | {group, stream_id(), rabbitmq_stream_s3:offset()}
+    | {manifest, stream_id(), rabbitmq_stream_s3:epoch()}
     | unknown.
 parse_key(Key) ->
     case rabbitmq_stream_s3:split_key(Key) of

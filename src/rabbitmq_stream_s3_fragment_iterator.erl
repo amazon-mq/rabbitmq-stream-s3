@@ -39,7 +39,7 @@ as it descends into branches.
     %% retention has deleted (whose objects are gone). Reusing one value at
     %% every level is correct because the iterator only moves forward: a group
     %% entirely after this offset resolves to its first child (index 0).
-    start_offset :: osiris:offset()
+    start_offset :: rabbitmq_stream_s3:offset()
 }).
 
 -opaque iterator() :: #iterator{}.
@@ -47,7 +47,7 @@ as it descends into branches.
 -doc """
 Create an iterator positioned at the entry containing or following `Offset`.
 """.
--spec init(#manifest{}, osiris:offset(), get_group_fun()) -> iterator().
+-spec init(#manifest{}, rabbitmq_stream_s3:offset(), get_group_fun()) -> iterator().
 init(#manifest{entries = Entries, first_offset = FirstOffset}, Offset, GetGroupFun) ->
     StartOffset = max(Offset, FirstOffset),
     Idx = find_start_index(Entries, StartOffset),
@@ -107,7 +107,7 @@ all_refs(#manifest{entries = Entries}, GetGroupFun) ->
 %% Internal
 %% ------------------------------------------------------------------
 
--spec find_start_index(binary(), osiris:offset()) -> non_neg_integer().
+-spec find_start_index(binary(), rabbitmq_stream_s3:offset()) -> non_neg_integer().
 find_start_index(<<>>, _Offset) ->
     0;
 find_start_index(Entries, Offset) ->

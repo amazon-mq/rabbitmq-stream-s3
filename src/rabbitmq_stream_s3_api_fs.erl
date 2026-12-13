@@ -311,7 +311,7 @@ get_stream_data(StreamName0) ->
     end.
 
 -doc "Returns the sorted first offsets of fragment files stored for the given stream.".
--spec list_fragments(StreamName :: binary()) -> [osiris:offset()].
+-spec list_fragments(StreamName :: binary()) -> [rabbitmq_stream_s3:offset()].
 list_fragments(StreamName) ->
     case get_stream_data(StreamName) of
         {ok, _Manifest, Fragments} ->

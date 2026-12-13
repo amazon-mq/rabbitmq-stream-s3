@@ -57,7 +57,7 @@ returned by the functional core module.
     counter :: counters:counters_ref(),
     fragment_target_size :: non_neg_integer(),
     reference :: term(),
-    epoch :: non_neg_integer()
+    epoch :: rabbitmq_stream_s3:epoch()
 }).
 
 -define(OFFSET_FORMATTER, {?MODULE, identity_formatter, []}).
@@ -294,13 +294,13 @@ returned by the functional core module.
     %% await_offset callers that arrived before the manifest was reconciled,
     %% while there is no core to wait on. They are handed to the core once it
     %% exists.
-    early_waiters = [] :: [{osiris:offset(), gen_server:from()}],
+    early_waiters = [] :: [{rabbitmq_stream_s3:offset(), gen_server:from()}],
     %% Fragments currently being retried after a non-transient (confirmed-fatal)
     %% upload error, keyed by transfer Ref with their first offset. The pipeline
     %% stalls head-of-line, but several fragments can each hit a non-transient
     %% error, so this is a set; the upload_stalled_offset gauge reflects the
     %% lowest (head) stalled offset, or 0 when empty.
-    stalled_transfers = #{} :: #{reference() => osiris:offset()},
+    stalled_transfers = #{} :: #{reference() => rabbitmq_stream_s3:offset()},
     %% Set when the core asks to shut down (the stream's metadata node was
     %% deleted). The handler that executed the effect returns {stop, normal}.
     stopping = false :: boolean(),
@@ -312,7 +312,7 @@ returned by the functional core module.
     %% milliseconds, and the bound of the last GC sweep a run made. See
     %% rabbitmq_stream_s3_history_reaper.
     history_reap :: {reference(), integer()} | undefined,
-    history_swept_bound :: osiris:offset() | undefined
+    history_swept_bound :: rabbitmq_stream_s3:offset() | undefined
 }).
 
 -doc "Start a remote replica reader for the given stream.".
@@ -1761,7 +1761,9 @@ leader_overview(WriterPid, Attempts) ->
 -spec plan(
     rabbitmq_stream_s3_timeline:decision(),
     #manifest{},
-    {empty | {osiris:offset(), osiris:offset()}, [{osiris:epoch(), osiris:offset()}]},
+    {empty | {rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()}, [
+        {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}
+    ]},
     #state{}
 ) ->
     {ok, #{
@@ -2054,7 +2056,7 @@ delete_refs(StreamId, Trigger, Refs) ->
 %% invariants require, and so first_offset only moves forward: it feeds the
 %% first_offset counter and GC. See the Reset safety invariant in
 %% docs/invariants.md.
--spec reset_manifest(osiris:offset(), rabbitmq_stream_s3_db:revision()) -> #manifest{}.
+-spec reset_manifest(rabbitmq_stream_s3:offset(), rabbitmq_stream_s3_db:revision()) -> #manifest{}.
 reset_manifest(LocalFirst, Revision) ->
     #manifest{first_offset = LocalFirst, next_offset = LocalFirst, revision = Revision}.
 
@@ -2167,7 +2169,7 @@ start_reading0(
 %% therefore equivalent to comparing against the stalled fragment's offset, and
 %% mirrors the check start_reading0/1 makes against StartOffset at reader init.
 -spec local_log_ahead(#state{}) ->
-    {true, osiris:offset(), osiris:offset()} | false.
+    {true, rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()} | false.
 local_log_ahead(#state{cfg = #cfg{shared = Shared}, core = Core}) ->
     NextOffset = (rabbitmq_stream_s3_replica_reader_core:manifest(Core))#manifest.next_offset,
     LocalFirst = osiris_log_shared:first_chunk_id(Shared),
@@ -2187,7 +2189,9 @@ local_log_ahead(#state{cfg = #cfg{shared = Shared}, core = Core}) ->
 %% left in S3 for orphan garbage collection. resolve_and_start/1 handles a
 %% transient resolution failure by scheduling a retry, so recovery is not lost
 %% to a store blip.
--spec handle_local_log_ahead(osiris:offset(), osiris:offset(), term(), #state{}) -> #state{}.
+-spec handle_local_log_ahead(
+    rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset(), term(), #state{}
+) -> #state{}.
 handle_local_log_ahead(
     LocalFirst, NextOffset, Reason, #state{cfg = #cfg{stream = StreamId}} = State0
 ) ->

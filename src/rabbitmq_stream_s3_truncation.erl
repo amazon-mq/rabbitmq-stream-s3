@@ -52,14 +52,14 @@ returned objects after it has committed the new manifest.
 
 -record(cut, {
     entries :: rabbitmq_stream_s3:entries(),
-    next_offset :: osiris:offset(),
+    next_offset :: rabbitmq_stream_s3:offset(),
     last_timestamp :: osiris:timestamp(),
     removed_bytes = 0 :: non_neg_integer(),
     deletions = [] :: [#fragment_ref{} | #group_ref{}],
     created = [] :: [#fragment_ref{} | #group_ref{}],
     %% The first offset and the new last timestamp of the fragment that was
     %% replaced by its prefix, if any.
-    replaced = none :: none | {osiris:offset(), osiris:timestamp()}
+    replaced = none :: none | {rabbitmq_stream_s3:offset(), osiris:timestamp()}
 }).
 
 -doc """
@@ -71,7 +71,7 @@ epoch history ends at `ChunkId`.
 Fails if an object cannot be read or written. The failure lists the objects
 written before it, which no manifest references, for the caller to delete.
 """.
--spec truncate(#manifest{}, osiris:offset(), io()) ->
+-spec truncate(#manifest{}, rabbitmq_stream_s3:offset(), io()) ->
     {ok, result()} | {error, term(), [#fragment_ref{} | #group_ref{}]}.
 truncate(
     #manifest{

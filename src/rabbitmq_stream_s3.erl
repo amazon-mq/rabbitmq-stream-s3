@@ -17,7 +17,23 @@ With 32 bits and N competing pairs, collision probability is ~N^2/2^32. In
 practice, elections producing competing uploads at the same offset are rare,
 so 32 bits is sufficient.
 """.
--type uid() :: non_neg_integer().
+-nominal uid() :: non_neg_integer().
+
+-doc """
+An Osiris offset: a record offset or the offset of a chunk's first record
+(its chunk ID).
+
+This is nominal so that Dialyzer reports an offset passed where an epoch,
+a byte offset or a UID is expected. Plain integers, such as those returned
+by Osiris functions, are still accepted.
+""".
+-nominal offset() :: osiris:offset().
+
+-doc "An Osiris epoch.".
+-nominal epoch() :: osiris:epoch().
+
+-doc "A position in bytes within a file, an object or a buffer.".
+-nominal byte_offset() :: non_neg_integer().
 
 -doc """
 A key within a bucket.
@@ -56,10 +72,13 @@ efficiently using the `rabbitmq_stream_s3_array` module.
     max_age := milliseconds()
 }.
 
--type range() :: empty | {From :: osiris:offset(), To :: osiris:offset()}.
+-type range() :: empty | {From :: offset(), To :: offset()}.
 
 -export_type([
     uid/0,
+    offset/0,
+    epoch/0,
+    byte_offset/0,
     key/0,
     entry/0,
     entries/0,
@@ -126,11 +145,11 @@ given suffix.
 
 The offset is padded with leading zeroes to a width of 20.
 """.
--spec offset_filename(osiris:offset(), Suffix :: binary()) -> filename().
+-spec offset_filename(offset(), Suffix :: binary()) -> filename().
 offset_filename(Offset, Suffix) when is_integer(Offset) andalso is_binary(Suffix) ->
     <<(pad_zeroes(Offset))/binary, $., Suffix/binary>>.
 
--spec pad_zeroes(osiris:offset()) -> <<_:20 * 8>>.
+-spec pad_zeroes(offset()) -> <<_:20 * 8>>.
 pad_zeroes(Offset) ->
     %% Same as `io_lib:format("~20..0B", [Offset])` but much more efficient.
     %% NOTE: 2^64 is 20 digits.
@@ -224,7 +243,7 @@ fragment_key(StreamId, #fragment_ref{offset = Offset, uid = Uid}) ->
     fragment_key(StreamId, Offset, Uid).
 
 -doc "Returns the key for the given fragment offset and UID".
--spec fragment_key(stream_id(), osiris:offset(), uid()) -> key().
+-spec fragment_key(stream_id(), offset(), uid()) -> key().
 fragment_key(StreamId, Offset, Uid) when
     is_binary(StreamId) andalso is_integer(Offset) andalso is_integer(Uid)
 ->
@@ -280,21 +299,21 @@ split_key(_Key) ->
     undefined.
 
 -doc "Extracts the first offset from a segment filename".
--spec segment_file_offset(file:filename_all()) -> osiris:offset().
+-spec segment_file_offset(file:filename_all()) -> offset().
 segment_file_offset(Filename) ->
     filename_offset(filename:basename(Filename, <<".segment">>)).
 
 -doc "Extracts the first offset from an index filename".
--spec index_file_offset(file:filename_all()) -> osiris:offset().
+-spec index_file_offset(file:filename_all()) -> offset().
 index_file_offset(Filename) ->
     filename_offset(filename:basename(Filename, <<".index">>)).
 
 -doc "Extracts the first offset from a fragment key".
--spec fragment_key_offset(key()) -> osiris:offset().
+-spec fragment_key_offset(key()) -> offset().
 fragment_key_offset(Key) ->
     filename_offset(filename:rootname(filename:basename(Key, <<".fragment">>))).
 
--spec filename_offset(file:filename_all()) -> osiris:offset().
+-spec filename_offset(file:filename_all()) -> offset().
 filename_offset(Basename) when is_binary(Basename) ->
     binary_to_integer(Basename);
 filename_offset(Basename) when is_list(Basename) ->

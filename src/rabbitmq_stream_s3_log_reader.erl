@@ -93,15 +93,15 @@ tier.
     pid :: pid(),
     stream :: stream_id(),
     transport :: tcp | ssl,
-    next_offset :: osiris:offset(),
+    next_offset :: rabbitmq_stream_s3:offset(),
     shared :: atomics:atomics_ref(),
-    fragment :: osiris:offset(),
-    position :: byte_offset(),
+    fragment :: rabbitmq_stream_s3:offset(),
+    position :: rabbitmq_stream_s3:byte_offset(),
     filter :: osiris_bloom:mstate() | undefined,
     chunk_selector :: all | user_data,
     %% The epoch and ID of the last chunk read from the remote tier. The
     %% handoff to the local tier checks it against the local log's timeline.
-    last :: {osiris:epoch(), osiris:offset()} | undefined
+    last :: {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()} | undefined
 }).
 
 -record(?MODULE, {
@@ -111,7 +111,7 @@ tier.
 }).
 
 -record(remote_iterator, {
-    next_offset :: osiris:offset(),
+    next_offset :: rabbitmq_stream_s3:offset(),
     data :: binary()
 }).
 
@@ -803,7 +803,7 @@ iodata_prefix([], Len, _Acc) ->
 %% TODO: revise this comment as more moves into the server.
 -spec read_header(#remote{}) ->
     {ok, osiris_log:header_map(), #remote{}}
-    | {become_local, osiris:offset(), #remote{}}
+    | {become_local, rabbitmq_stream_s3:offset(), #remote{}}
     | {end_of_stream, #remote{}}
     | {error, timeout}
     | {error, {remote_reader_down, term()}}.
@@ -1042,7 +1042,9 @@ check_local_timeline(StreamId, {_, ChunkId} = Last, #{dir := Dir}) ->
 
 %% Close the consumer, as a CRC failure does, so that it resubscribes on the new
 %% timeline.
--spec timeline_changed(stream_id(), {osiris:epoch(), osiris:offset()}, list(), string()) ->
+-spec timeline_changed(
+    stream_id(), {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}, list(), string()
+) ->
     no_return().
 timeline_changed(StreamId, Last, Epochs, Source) ->
     ?LOG_WARNING(
@@ -1206,7 +1208,7 @@ check_remote_timeline(StreamId, Last) ->
     }).
 
 -spec find_position(
-    {offset, osiris:offset()} | {timestamp, osiris:timestamp()},
+    {offset, rabbitmq_stream_s3:offset()} | {timestamp, osiris:timestamp()},
     #manifest{},
     stream_id()
 ) -> {ok, #remote_location{}} | {error, any()}.
@@ -1259,7 +1261,7 @@ find_position(Spec, #manifest{} = Manifest, StreamId) ->
 %% object. Resolution against the complete prefix still yields a valid
 %% position and forward iteration recovers the unindexed tail chunk, so this
 %% is tolerated rather than rejected, but it must not pass silently.
--spec warn_on_partial_index(stream_id(), osiris:offset(), binary()) -> ok.
+-spec warn_on_partial_index(stream_id(), rabbitmq_stream_s3:offset(), binary()) -> ok.
 warn_on_partial_index(StreamId, FragmentOffset, IndexData) ->
     case partial_index_bytes(IndexData) of
         0 ->
@@ -1294,7 +1296,7 @@ and then searched recursively.
 """.
 -spec find_fragment(
     rabbitmq_stream_s3:entries(),
-    {offset, osiris:offset()} | {timestamp, osiris:timestamp()},
+    {offset, rabbitmq_stream_s3:offset()} | {timestamp, osiris:timestamp()},
     fun((#group_ref{}) -> {ok, rabbitmq_stream_s3:entries()} | {error, any()})
 ) -> {ok, #fragment_ref{}} | {error, {group_fetch_failed, term()}}.
 find_fragment(Entries, Spec, GetGroup) ->
@@ -1469,20 +1471,24 @@ resolve_first_lookup({error, {group_fetch_failed, _} = Reason}) ->
 
 -type read_result(Data) ::
     {ok, Data}
-    | {next_fragment, osiris:offset()}
-    | {become_local, osiris:offset()}
+    | {next_fragment, rabbitmq_stream_s3:offset()}
+    | {become_local, rabbitmq_stream_s3:offset()}
     | end_of_stream
     | {error, timeout}
     | {error, {remote_reader_down, term()}}.
 
--spec read(pid(), byte_offset(), pos_integer(), rabbitmq_stream_s3_remote_reader:hint()) ->
+-spec read(
+    pid(), rabbitmq_stream_s3:byte_offset(), pos_integer(), rabbitmq_stream_s3_remote_reader:hint()
+) ->
     read_result(binary()).
 read(RemoteReader, Offset, Bytes, Hint) ->
     read(RemoteReader, Offset, Bytes, Hint, read, 1).
 
 %% As `read/4`, but without flattening the reader's blocks into one binary. For
 %% callers that hand the bytes on as iodata; see `rabbitmq_stream_s3_remote_reader:read/4`.
--spec read_iodata(pid(), byte_offset(), pos_integer(), rabbitmq_stream_s3_remote_reader:hint()) ->
+-spec read_iodata(
+    pid(), rabbitmq_stream_s3:byte_offset(), pos_integer(), rabbitmq_stream_s3_remote_reader:hint()
+) ->
     read_result([binary()]).
 read_iodata(RemoteReader, Offset, Bytes, Hint) ->
     read(RemoteReader, Offset, Bytes, Hint, read_iodata, 1).

@@ -131,7 +131,7 @@ synchronous feedback is generated.
 
 %% A read request from the log reader.
 -record(read, {
-    offset :: byte_offset(),
+    offset :: rabbitmq_stream_s3:byte_offset(),
     bytes :: pos_integer(),
     hint :: hint()
 }).
@@ -145,10 +145,10 @@ synchronous feedback is generated.
     from :: gen_server:from() | undefined,
     %% The pending read's hint and position. A `chunk_boundary' read returns a
     %% chunk header.
-    hint :: {hint(), byte_offset()} | undefined,
+    hint :: {hint(), rabbitmq_stream_s3:byte_offset()} | undefined,
     %% The epoch and ID of the last chunk whose header this reader served. A
     %% refreshed manifest is only followed if this chunk is on its timeline.
-    last :: {osiris:epoch(), osiris:offset()} | undefined,
+    last :: {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()} | undefined,
     %% Timer that fires deadline_expired if the pending read is not served in time.
     deadline_timer :: reference() | undefined,
     %% Token tagging the current deadline timer's message. cancel_timer cannot
@@ -163,7 +163,7 @@ synchronous feedback is generated.
     requests = #{} :: #{
         rabbitmq_stream_s3_api:async_req() => {
             rabbitmq_stream_s3_remote_reader_core:request_id(),
-            osiris:offset(),
+            rabbitmq_stream_s3:offset(),
             rabbitmq_stream_s3_api:async_state()
         }
     },

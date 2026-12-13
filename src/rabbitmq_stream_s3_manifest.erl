@@ -17,7 +17,7 @@ fragments (via tree-branch-like "group" objects, for large enough streams).
 -type t() :: #manifest{}.
 -type edit() :: #edit{}.
 -type get_group_fun() :: rabbitmq_stream_s3_fragment_iterator:get_group_fun().
--type epochs() :: [{osiris:epoch(), osiris:offset()}].
+-type epochs() :: [{rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}].
 
 -export_type([t/0, edit/0, epochs/0]).
 

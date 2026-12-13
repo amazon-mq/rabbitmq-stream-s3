@@ -25,7 +25,7 @@ the leader's `osiris_log:last_epoch_chunk_ids/2`.
     match
     %% The chunks up to and including this chunk are on the leader's
     %% timeline, and the chunks after it are not.
-    | {truncate, osiris:offset()}
+    | {truncate, rabbitmq_stream_s3:offset()}
     %% No chunk in the manifest is on the leader's timeline, or the manifest
     %% holds no chunk and its next offset is not known to be a chunk boundary
     %% on the leader's timeline. Tiering restarts from the leader's local
@@ -64,8 +64,8 @@ boundary on the leader's timeline, and it resets.
 """.
 -spec reconcile(
     #manifest{},
-    empty | {osiris:offset(), osiris:offset()},
-    [{osiris:epoch(), osiris:offset()}]
+    empty | {rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()},
+    [{rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}]
 ) -> decision().
 reconcile(
     #manifest{first_offset = F, next_offset = N, epochs = []}, LeaderRange, _LeaderEpochs
@@ -177,7 +177,9 @@ because chunks below the history's first offset are removed by retention, not
 by a timeline change. A chunk in an epoch that retention removed entirely is
 not on the timeline, because nothing left can show that it is.
 """.
--spec on_timeline({osiris:epoch(), osiris:offset()}, [{osiris:epoch(), osiris:offset()}]) ->
+-spec on_timeline({rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}, [
+    {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}
+]) ->
     boolean().
 on_timeline({E, ChId}, Epochs) ->
     on_timeline(E, ChId, undefined, Epochs).

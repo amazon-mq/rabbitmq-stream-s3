@@ -48,7 +48,7 @@ below it, reports that the history can be dropped.
 
 -type args() :: #{
     stream := stream_id(),
-    epoch := osiris:epoch(),
+    epoch := rabbitmq_stream_s3:epoch(),
     %% The history of the last committed root, and of the live manifest.
     persisted := #manifest_history{},
     live := #manifest_history{},
@@ -57,19 +57,19 @@ below it, reports that the history can be dropped.
     grace_period_ms := non_neg_integer(),
     now_ms := integer(),
     %% The bound of the last GC sweep a run made, if any.
-    swept_bound := osiris:offset() | undefined
+    swept_bound := rabbitmq_stream_s3:offset() | undefined
 }.
 
 -type result() :: #{
     %% The new oldest kept root and its first entry, and the roots that
     %% expired, oldest first. Empty when none did.
-    oldest := {#manifest_ref{}, osiris:offset()},
+    oldest := {#manifest_ref{}, rabbitmq_stream_s3:offset()},
     expired := [#manifest_ref{}],
     deleted := non_neg_integer(),
     %% No root below the current one is left and the grace period is zero, so
     %% the history can be dropped.
     drained := boolean(),
-    swept_bound := osiris:offset() | undefined
+    swept_bound := rabbitmq_stream_s3:offset() | undefined
 }.
 
 -export_type([args/0, result/0]).
@@ -159,12 +159,12 @@ Walk the chain forward from `Oldest` over the roots after it, which
 when the walk reaches the end of the listed roots.
 """.
 -spec walk_pages(
-    {#manifest_ref{}, osiris:offset()},
+    {#manifest_ref{}, rabbitmq_stream_s3:offset()},
     fun((start | term()) -> {ok, [#manifest_ref{}], done | term()} | {error, term()}),
     #manifest_ref{},
     fun((#manifest_ref{}) -> {ok, #root_meta{}} | {error, term()}),
     integer()
-) -> {ok, {#manifest_ref{}, osiris:offset()}, [#manifest_ref{}]} | {error, term()}.
+) -> {ok, {#manifest_ref{}, rabbitmq_stream_s3:offset()}, [#manifest_ref{}]} | {error, term()}.
 walk_pages(Oldest, ListPage, Head, ReadMeta, ExpiredBefore) ->
     walk_pages(Oldest, start, [], ListPage, Head, ReadMeta, ExpiredBefore, []).
 
@@ -194,13 +194,14 @@ status is `more` when the walk reached the end of `Refs` and the chain may
 continue in roots after them.
 """.
 -spec walk(
-    {#manifest_ref{}, osiris:offset()},
+    {#manifest_ref{}, rabbitmq_stream_s3:offset()},
     [#manifest_ref{}],
     #manifest_ref{},
     fun((#manifest_ref{}) -> {ok, #root_meta{}} | {error, term()}),
     integer()
 ) ->
-    {done | more, {#manifest_ref{}, osiris:offset()}, [#manifest_ref{}]} | {error, term()}.
+    {done | more, {#manifest_ref{}, rabbitmq_stream_s3:offset()}, [#manifest_ref{}]}
+    | {error, term()}.
 walk(Oldest, Refs, Head, ReadMeta, ExpiredBefore) ->
     walk(Oldest, Refs, Head, ReadMeta, ExpiredBefore, []).
 

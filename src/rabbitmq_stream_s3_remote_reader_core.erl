@@ -118,7 +118,7 @@ and transitions immediately if available, or signals that more data is needed.
 }).
 
 -record(pending, {
-    offset :: byte_offset(),
+    offset :: rabbitmq_stream_s3:byte_offset(),
     bytes :: pos_integer(),
     hint :: chunk_boundary | within_chunk
 }).
@@ -236,12 +236,12 @@ and transitions immediately if available, or signals that more data is needed.
 }).
 
 -type state() :: #state{}.
--type fragment_offset() :: osiris:offset().
+-type fragment_offset() :: rabbitmq_stream_s3:offset().
 -type request_id() :: rabbitmq_stream_s3_read_pipeline:request_id().
 -type backoff() :: rabbitmq_stream_s3_read_pipeline:backoff().
 
 -type event() ::
-    {read, byte_offset(), pos_integer(), chunk_boundary | within_chunk}
+    {read, rabbitmq_stream_s3:byte_offset(), pos_integer(), chunk_boundary | within_chunk}
     | {data, request_id(), binary(), done | continue}
     | {request_error, request_id(), fragment_offset(), term()}
     | {retry, backoff()}
@@ -265,13 +265,13 @@ budget would fix. See `room/1` and "concurrency control".
 
 -type effect() ::
     {reply, read_result()}
-    | {start_request, request_id(), rabbitmq_stream_s3:key(), {byte_offset(), byte_offset()},
-        fragment_offset()}
+    | {start_request, request_id(), rabbitmq_stream_s3:key(),
+        {rabbitmq_stream_s3:byte_offset(), rabbitmq_stream_s3:byte_offset()}, fragment_offset()}
     | {cancel_request, request_id()}
     | {cancel_requests, all}
     | {set_timer, backoff(), pos_integer()}
     | {cancel_timers, all}
-    | {refresh_iterator, osiris:offset() | #fragment_ref{}}
+    | {refresh_iterator, rabbitmq_stream_s3:offset() | #fragment_ref{}}
     | {observe, observe_kind() | {stall, stall_reason()}}
     | {fatal_error, term()}
     | stop.
@@ -282,8 +282,8 @@ budget would fix. See `room/1` and "concurrency control".
 -type read_result() ::
     {ok, [binary()]}
     | {error, timeout}
-    | {next_fragment, osiris:offset()}
-    | {become_local, osiris:offset()}
+    | {next_fragment, rabbitmq_stream_s3:offset()}
+    | {become_local, rabbitmq_stream_s3:offset()}
     | end_of_stream.
 
 -export_type([state/0, event/0, effect/0, read_result/0, request_id/0, backoff/0]).
@@ -321,7 +321,7 @@ budget would fix. See `room/1` and "concurrency control".
 %% The id the pipeline minted for the range a fragment has outstanding at a
 %% position. Tests describe what S3 answers - a range of bytes - rather than
 %% which id it happened to be given.
--spec request_id(state(), fragment_offset(), byte_offset()) ->
+-spec request_id(state(), fragment_offset(), rabbitmq_stream_s3:byte_offset()) ->
     {ok, rabbitmq_stream_s3_read_pipeline:request_id()} | error.
 request_id(State, Fragment, RangeStart) ->
     rabbitmq_stream_s3_read_pipeline:find_request(Fragment, RangeStart, pipeline(State)).
@@ -336,7 +336,7 @@ request_id(State, Fragment, RangeStart) ->
 -spec init(
     stream_id(),
     #fragment_ref{},
-    byte_offset(),
+    rabbitmq_stream_s3:byte_offset(),
     rabbitmq_stream_s3_fragment_iterator:iterator(),
     map()
 ) ->
@@ -654,7 +654,7 @@ is_prefetched_fragment(Fragment, #state{peeks = Peeks} = State) ->
         lists:any(fun({#fragment_ref{offset = Offset}, _}) -> Offset =:= Fragment end, Peeks).
 
 %% @doc Returns the pending read, if any.
--spec pending(state()) -> undefined | {byte_offset(), pos_integer()}.
+-spec pending(state()) -> undefined | {rabbitmq_stream_s3:byte_offset(), pos_integer()}.
 pending(#state{pending = undefined}) -> undefined;
 pending(#state{pending = #pending{offset = O, bytes = B}}) -> {O, B}.
 
@@ -662,7 +662,7 @@ pending(#state{pending = #pending{offset = O, bytes = B}}) -> {O, B}.
 current_fragment(State) ->
     rabbitmq_stream_s3_read_pipeline:current_fragment(pipeline(State)).
 
--spec current_fragment_offset(state()) -> osiris:offset().
+-spec current_fragment_offset(state()) -> rabbitmq_stream_s3:offset().
 current_fragment_offset(State) ->
     rabbitmq_stream_s3_read_pipeline:current_fragment_offset(pipeline(State)).
 
@@ -709,13 +709,14 @@ serve_rate(#state{serve_rate = Rate}) ->
 pipeline(#state{pipeline = Pipeline}) -> Pipeline.
 
 -ifdef(TEST).
--spec outstanding_ranges(state()) -> [{fragment_offset(), byte_offset(), byte_offset()}].
+-spec outstanding_ranges(state()) ->
+    [{fragment_offset(), rabbitmq_stream_s3:byte_offset(), rabbitmq_stream_s3:byte_offset()}].
 outstanding_ranges(State) ->
     rabbitmq_stream_s3_read_pipeline:outstanding_ranges(pipeline(State)).
 
 %% Where the consumer has read up to, so a test can carry on reading from
 %% wherever an earlier phase left the reader rather than assuming a position.
--spec read_position(state()) -> byte_offset().
+-spec read_position(state()) -> rabbitmq_stream_s3:byte_offset().
 read_position(State) ->
     rabbitmq_stream_s3_read_pipeline:read_position(pipeline(State)).
 

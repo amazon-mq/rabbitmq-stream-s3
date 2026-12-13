@@ -113,7 +113,7 @@ manifest row.
     %% The member's epoch. Manifest-driven local retention trims only against a
     %% manifest cached in this epoch. `undefined' when unknown, which never
     %% trims.
-    epoch :: osiris:epoch() | undefined,
+    epoch :: rabbitmq_stream_s3:epoch() | undefined,
     %% Monitor ref for the osiris member that registered this context. When the
     %% member goes down the context is dropped; see handle_info/2.
     mref :: reference()
@@ -336,7 +336,7 @@ local retention compares with the epoch of the cached manifest.
     file:filename_all(),
     atomics:atomics_ref(),
     counters:counters_ref(),
-    osiris:epoch() | undefined
+    rabbitmq_stream_s3:epoch() | undefined
 ) -> ok | {error, noproc | shutdown | timeout}.
 register_replica_context(StreamId, MemberPid, Dir, Shared, Counter, Epoch) ->
     try
@@ -357,7 +357,7 @@ The epoch of this node's member of the stream, if `Shared` is the `shared`
 atomics of the member whose context is registered. `undefined` once the member
 has been replaced.
 """.
--spec context_epoch(stream_id(), atomics:atomics_ref()) -> osiris:epoch() | undefined.
+-spec context_epoch(stream_id(), atomics:atomics_ref()) -> rabbitmq_stream_s3:epoch() | undefined.
 context_epoch(StreamId, Shared) ->
     try
         gen_server:call(?MODULE, {context_epoch, StreamId, Shared})

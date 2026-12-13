@@ -52,7 +52,7 @@
 %% the necessary info to construct the fragment's S3 key and locate the index
 %% boundary within the object.
 -record(fragment_ref, {
-    offset :: osiris:offset(),
+    offset :: rabbitmq_stream_s3:offset(),
     uid :: rabbitmq_stream_s3:uid(),
     size :: non_neg_integer()
 }).
@@ -60,7 +60,7 @@
 %% A pointer to a manifest root object. The revision is the Khepri revision the
 %% root was committed at, or would have been if its commit had succeeded.
 -record(manifest_ref, {
-    epoch :: osiris:epoch(),
+    epoch :: rabbitmq_stream_s3:epoch(),
     uid :: rabbitmq_stream_s3:uid(),
     revision = 0 :: non_neg_integer()
 }).
@@ -72,13 +72,13 @@
     %% root was committed, this root included. GC deletes no group object below
     %% it, because every group in a root's tree starts at or after the root's
     %% first entry.
-    first :: osiris:offset(),
+    first :: rabbitmq_stream_s3:offset(),
     %% The oldest kept root and the offset of its first entry.
     oldest :: #manifest_ref{},
-    oldest_first :: osiris:offset(),
+    oldest_first :: rabbitmq_stream_s3:offset(),
     %% The kept roots that a reset installed, each with the offset of its first
     %% entry, oldest first. A reset can start below every root before it.
-    resets = [] :: [{osiris:offset(), #manifest_ref{}}]
+    resets = [] :: [{rabbitmq_stream_s3:offset(), #manifest_ref{}}]
 }).
 
 %% The metadata a root object records about itself, alongside the manifest.
@@ -93,14 +93,14 @@
     reset = false :: boolean(),
     %% The offset of the root's first entry. See
     %% `rabbitmq_stream_s3_history:first_entry/1'.
-    first_entry = 0 :: osiris:offset()
+    first_entry = 0 :: rabbitmq_stream_s3:offset()
 }).
 
 -define(FRAGMENT_VERSION, 1).
 
 -record(remote_location, {
-    position :: byte_offset(),
-    chunk_id :: osiris:offset(),
+    position :: rabbitmq_stream_s3:byte_offset(),
+    chunk_id :: rabbitmq_stream_s3:offset(),
     fragment_ref :: #fragment_ref{},
     iterator :: rabbitmq_stream_s3_fragment_iterator:iterator()
 }).
@@ -216,7 +216,7 @@
 -record(manifest, {
     %% The offset of the first chunk in the first fragment in the remote
     %% tier. Used to set the first_offset counter.
-    first_offset = 0 :: osiris:offset(),
+    first_offset = 0 :: rabbitmq_stream_s3:offset(),
     %% The timestamp of the first chunk in the first fragment in the
     %% remote tier. Used to set the first_timestamp counter.
     first_timestamp = -1 :: osiris:timestamp(),
@@ -227,7 +227,7 @@
     %% that the log has been uploaded without any holes. This corresponds to
     %% `#fragment.next_offset' for the last fragment which has been uploaded
     %% to the remote tier.
-    next_offset = 0 :: osiris:offset(),
+    next_offset = 0 :: rabbitmq_stream_s3:offset(),
     %% Total size of segment data in the remote tier. This does not count
     %% headers or index data. This is the summed `#fragment.size` of
     %% all fragments in the remote tier.
@@ -262,8 +262,6 @@
 -define(MAX_SEGMENT_SIZE_BYTES, 536_870_912).
 -endif.
 
--type byte_offset() :: non_neg_integer().
-
 %% The name of a stream. This is a unique identifier for an incarnation of a
 %% stream, meaning that it will not be identical if you delete a stream queue
 %% and recreate it. RabbitMQ sets these to be the vhost name, stream name and
@@ -280,10 +278,10 @@
 %% * Retention: entries is empty and the section at pos with length len is
 %%   deleted. Pos is always zero.
 -record(edit, {
-    first_offset :: osiris:offset(),
+    first_offset :: rabbitmq_stream_s3:offset(),
     first_timestamp :: osiris:timestamp(),
     first_last_timestamp :: osiris:timestamp(),
-    next_offset :: osiris:offset() | undefined,
+    next_offset :: rabbitmq_stream_s3:offset() | undefined,
     %% The epoch history after the edit, or `undefined' to keep the
     %% manifest's. Only appends set it.
     epochs = undefined :: rabbitmq_stream_s3_manifest:epochs() | undefined,
@@ -301,7 +299,7 @@
 %% A pointer to a group object. Together with the stream ID this has all of
 %% the necessary info to create the group's object key.
 -record(group_ref, {
-    offset :: osiris:offset(),
+    offset :: rabbitmq_stream_s3:offset(),
     kind :: rabbitmq_stream_s3:kind(),
     uid :: rabbitmq_stream_s3:uid()
 }).
