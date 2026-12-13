@@ -67,8 +67,8 @@ jobs:
             final-read-tier: 's3'
         include:
           - rmq-version: 'streams-tiered-storage'
-            otp-version: 27
-            elixir-version: 1.18
+            otp-version: 29
+            elixir-version: '1.20'
     steps:
       - name: Free up disk space
         # A full server build plus five brokers, MinIO and Toxiproxy is

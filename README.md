@@ -22,6 +22,8 @@ metrics endpoint on port 15692.
 
 ## Prerequisites
 
+The plugin requires Erlang/OTP 29 or later.
+
 This project currently requires specific development branches of the `rabbitmq-server` and `osiris` repositories:
 
 ### rabbitmq-server

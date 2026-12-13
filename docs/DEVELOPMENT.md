@@ -4,7 +4,8 @@ How to build, test, and format code in this plugin.
 
 ## Prerequisites
 
-- Erlang/OTP 27 or later
+- Erlang/OTP 29 or later
+- Elixir 1.17 to 1.20, for the RabbitMQ CLI tools
 - GNU Make 4 (on some systems this is `gmake`, on others `make`)
 
 ## Getting the source
