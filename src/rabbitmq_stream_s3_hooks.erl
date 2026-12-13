@@ -16,6 +16,8 @@ retention is updated.
 -include("include/logging.hrl").
 -include_lib("kernel/include/logger.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -export([
     on_init/3,
     on_retention_updated/2,

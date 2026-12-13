@@ -75,6 +75,8 @@ and transitions immediately if available, or signals that more data is needed.
 -include_lib("stdlib/include/assert.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref]).
+
 %% Bounds of the `pool_busy` backoff. It starts low to catch a connection as
 %% soon as its handshake completes and caps well below the retry backoff, since
 %% a saturated pool is a local condition, not a reason to leave S3 alone.

@@ -14,6 +14,99 @@ fragments (via tree-branch-like "group" objects, for large enough streams).
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-export_record([root_meta, manifest, edit]).
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+
+%% The metadata a root object records about itself, alongside the manifest.
+-record #root_meta{
+    %% The Khepri revision the root was committed at.
+    revision = 0 :: non_neg_integer(),
+    %% The system time of the commit, in milliseconds.
+    committed_at = 0 :: integer(),
+    %% The committed root this root replaced, if any.
+    parent = undefined :: #manifest_ref{} | undefined,
+    %% Whether a reset installed this root.
+    reset = false :: boolean(),
+    %% The offset of the root's first entry. See
+    %% `rabbitmq_stream_s3_history:first_entry/1'.
+    first_entry = 0 :: rabbitmq_stream_s3:offset()
+}.
+
+%% This is the root of the manifest. A newly created, empty manifest can be
+%% identified by checking `#manifest.next_offset =:= 0'. Checking
+%% `#manifest.total_size =:= 0' or `#manifest.entries =:= <<>>' is not
+%% sufficient since the remote tier can become empty from retention.
+%% (TODO: is that actually true?)
+%%
+%% This record also contains the optimistic concurrency information necessary
+%% for the stream, i.e. `revision'.
+-record #manifest{
+    %% The offset of the first chunk in the first fragment in the remote
+    %% tier. Used to set the first_offset counter.
+    first_offset = 0 :: rabbitmq_stream_s3:offset(),
+    %% The timestamp of the first chunk in the first fragment in the
+    %% remote tier. Used to set the first_timestamp counter.
+    first_timestamp = -1 :: osiris:timestamp(),
+    %% The timestamp of the last chunk in the first fragment in the remote
+    %% tier. Used by max-age retention.
+    first_last_timestamp = -1 :: osiris:timestamp(),
+    %% The next offset which must be uploaded to the remote tier to ensure
+    %% that the log has been uploaded without any holes. This corresponds to
+    %% `#fragment.next_offset' for the last fragment which has been uploaded
+    %% to the remote tier.
+    next_offset = 0 :: rabbitmq_stream_s3:offset(),
+    %% Total size of segment data in the remote tier. This does not count
+    %% headers or index data. This is the summed `#fragment.size` of
+    %% all fragments in the remote tier.
+    total_size = 0 :: non_neg_integer(),
+    %% The last chunk ID of each epoch of the manifest's chunks, oldest epoch
+    %% first, in the shape of `osiris_log:last_epoch_chunk_ids/2'. Retention
+    %% does not prune it: entries below `first_offset' describe chunks that
+    %% retention has removed, which lets a reader that read them check its
+    %% position against the timeline.
+    epochs = [] :: rabbitmq_stream_s3_manifest:epochs(),
+    %% The revision the manifest was last fetched or uploaded at.
+    %% This is used for an optimistic concurrency control.
+    revision = 0 :: rabbitmq_stream_s3_db:revision(),
+    %% The committed root the manifest was last fetched or uploaded as, or
+    %% `undefined' before the first commit. A commit records it as its parent.
+    ref = undefined :: #manifest_ref{} | undefined,
+    %% The history of the kept roots, or `undefined' when old roots are not
+    %% kept.
+    history = undefined :: #manifest_history{} | undefined,
+    %% An array of entries. Use the `?ENTRY/6' macro to access entries.
+    entries = <<>> :: rabbitmq_stream_s3:entries()
+}.
+
+%% An edit to the manifest entries array. This type generically covers
+%% insertions, deletions and replacements. Edits are passed from the writer
+%% to replica servers to express changes to the manifest.
+%% * New fragments applied: pos points to the end of the array, len is zero and
+%%   the entries are appended.
+%% * Rebalancing: the section at pos with length len is replaced with the new
+%%   entries sub-array.
+%% * Retention: entries is empty and the section at pos with length len is
+%%   deleted. Pos is always zero.
+-record #edit{
+    first_offset :: rabbitmq_stream_s3:offset(),
+    first_timestamp :: osiris:timestamp(),
+    first_last_timestamp :: osiris:timestamp(),
+    next_offset :: rabbitmq_stream_s3:offset() | undefined,
+    %% The epoch history after the edit, or `undefined' to keep the
+    %% manifest's. Only appends set it.
+    epochs = undefined :: rabbitmq_stream_s3_manifest:epochs() | undefined,
+    %% The history of the kept roots after the edit, or `keep' to keep the
+    %% manifest's. Commits and the root reaper set it.
+    history = keep :: keep | #manifest_history{} | undefined,
+    %% The difference in total segment size. Adds or removes from
+    %% #manifest.total_size depending on the operation.
+    size = 0 :: integer(),
+    entries = <<>> :: rabbitmq_stream_s3:entries(),
+    pos = 0 :: non_neg_integer(),
+    len = 0 :: non_neg_integer()
+}.
+
 -type t() :: #manifest{}.
 -type edit() :: #edit{}.
 -type get_group_fun() :: rabbitmq_stream_s3_fragment_iterator:get_group_fun().

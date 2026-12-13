@@ -21,6 +21,8 @@ is the only source for old data.
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -import(rabbitmq_stream_s3_test_helpers, [
     start_writer/2,
     start_writer/3,

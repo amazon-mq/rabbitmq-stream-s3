@@ -40,6 +40,10 @@ below it, reports that the history can be dropped.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [manifest_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [root_meta]).
+
 -export([run/1]).
 
 %% Enough for a root's metadata and a few kept resets, so the walk reads one

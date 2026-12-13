@@ -50,6 +50,8 @@ manifest row.
 -include("include/logging.hrl").
 -include_lib("kernel/include/logger.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+
 -define(TABLE, rabbitmq_stream_s3_manifest_cache).
 
 -define(C_RESYNCS_REQUESTED, 1).

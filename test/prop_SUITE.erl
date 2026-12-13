@@ -29,6 +29,10 @@ Covers:
 -include_lib("proper/include/proper.hrl").
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_log_reader, [remote_location]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+
 all() ->
     [
         %% Manifest edit properties

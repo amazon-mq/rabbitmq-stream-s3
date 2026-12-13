@@ -56,6 +56,24 @@ This makes interleavings testable as sequences of function calls without mocks, 
 
 Examples: `rabbitmq_stream_s3_replica_reader_core` (core) and `rabbitmq_stream_s3_replica_reader` (shell).
 
+## Records belong to a module
+
+A record shared between modules is a native record defined in the module that owns the type, next to the functions for working with it, not in `include/rabbitmq_stream_s3.hrl`. The owner exports it with `-export_record`, and other modules use it with `-import_record`:
+
+- `rabbitmq_stream_s3`: `#fragment_ref{}`, `#group_ref{}`, `#manifest_ref{}`
+- `rabbitmq_stream_s3_manifest`: `#manifest{}`, `#edit{}`, `#root_meta{}`
+- `rabbitmq_stream_s3_history`: `#manifest_history{}`
+- `rabbitmq_stream_s3_log_reader`: `#remote_location{}`
+
+Records private to one module stay tuple records.
+
+Two properties of native records follow from the runtime resolving an imported record, not the compiler:
+
+- The compiler does not check the fields of an imported record. `gmake check-native-records`, which CI runs, reports a field the record does not define and a construction that leaves a field without a default unset
+- Building an imported record raises `badrecord` while the owner is not loaded, because building a record does not load a module the way calling a function does. A running broker loads every module of the plugin at boot. The test runners load them first too (see `test/rabbitmq_stream_s3_load_cth.erl`)
+
+Because the record values carry their field names, a node can match and update a record built by a version of the plugin with more or fewer fields, as long as the fields it uses exist.
+
 ## Binary arrays
 
 The manifest stores entries as a flat binary (34 bytes per entry) rather than a list of records. `rabbitmq_stream_s3_array` provides operations over these binary arrays: `at/3`, `slice/3`, `partition_point/3`, `last/2`.

@@ -25,6 +25,10 @@ synchronous feedback is generated.
 -include("include/rabbitmq_stream_s3.hrl").
 -include("include/logging.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref]).
+-import_record(rabbitmq_stream_s3_log_reader, [remote_location]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -behaviour(gen_server).
 
 -record(cfg, {

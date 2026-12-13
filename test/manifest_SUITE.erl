@@ -9,6 +9,10 @@
 -include_lib("stdlib/include/assert.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [root_meta, manifest, edit]).
+
 %% Each test fragment covers 100 offsets and is 100 bytes of segment data.
 -define(SZ, 100).
 

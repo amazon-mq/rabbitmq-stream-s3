@@ -11,6 +11,9 @@ as it descends into branches.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -export([
     init/3,
     next/1,

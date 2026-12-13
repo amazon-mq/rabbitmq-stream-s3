@@ -10,6 +10,9 @@
 -include_lib("stdlib/include/assert.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 all() ->
     [
         cut_inside_a_root_fragment,

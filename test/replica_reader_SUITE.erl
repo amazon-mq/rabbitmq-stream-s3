@@ -36,6 +36,10 @@ have a way to form a barrier. To assert the results of retention we use the
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 -include_lib("rabbit/include/rabbit_khepri.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [root_meta, manifest]).
+
 -import(rabbitmq_stream_s3_test_helpers, [
     start_writer/2,
     start_writer/3,

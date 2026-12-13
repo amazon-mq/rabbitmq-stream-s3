@@ -24,6 +24,9 @@ listing, and starts over when it changed.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -export([verify/2, verify_for/1]).
 
 -define(ATTEMPTS, 3).

@@ -59,6 +59,10 @@ anchor absent and reap it.
 -include("include/logging.hrl").
 -include_lib("kernel/include/logger.hrl").
 
+-import_record(rabbitmq_stream_s3, [manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -export([run/0, run/1, run_stream/2, run_stream/3, sweep_stream/2]).
 
 -type mode() :: dry_run | delete.
@@ -950,7 +954,9 @@ still_dangling_respects_live_first_offset_test() ->
 %% With a history, a group is re-validated against the live history bound, not
 %% the floor and the leading group.
 still_dangling_respects_live_history_bound_test() ->
-    History = #manifest_history{first = 500, oldest = #manifest_ref{epoch = 2, uid = 1}},
+    History = #manifest_history{
+        first = 500, oldest = #manifest_ref{epoch = 2, uid = 1}, oldest_first = 500
+    },
     Cache = {#manifest{first_offset = 800, next_offset = 800, history = History}, 2},
     Group = fun(Offset) ->
         #{

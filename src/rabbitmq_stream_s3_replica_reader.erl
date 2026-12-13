@@ -17,6 +17,10 @@ returned by the functional core module.
 -include("include/logging.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [root_meta, manifest, edit]).
+
 -export([start_link/1, format_state/1, status/1, status/2]).
 -export([evaluate_local_retention/1, evaluate_local_retention/2]).
 -export([evaluate_remote_retention/1, evaluate_remote_retention/2]).

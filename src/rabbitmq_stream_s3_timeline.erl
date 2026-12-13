@@ -16,6 +16,8 @@ the leader's `osiris_log:last_epoch_chunk_ids/2`.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -export([reconcile/3, on_timeline/2]).
 
 -export_type([decision/0]).

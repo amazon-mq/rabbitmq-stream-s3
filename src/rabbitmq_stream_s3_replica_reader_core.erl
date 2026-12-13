@@ -12,6 +12,10 @@ testable without mocks or timing.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [manifest_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+
 -export([
     init/2,
     manifest/1,

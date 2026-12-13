@@ -17,6 +17,17 @@ tier.
 -include("include/rabbitmq_stream_s3.hrl").
 -include("include/logging.hrl").
 
+-export_record([remote_location]).
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
+-record #remote_location{
+    position :: rabbitmq_stream_s3:byte_offset(),
+    chunk_id :: rabbitmq_stream_s3:offset(),
+    fragment_ref :: #fragment_ref{},
+    iterator :: rabbitmq_stream_s3_fragment_iterator:iterator()
+}.
+
 -define(DOMAIN, #{domain => ?RMQLOG_DOMAIN_STREAM_S3}).
 
 -behaviour(osiris_log_reader).

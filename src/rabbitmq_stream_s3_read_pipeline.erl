@@ -49,6 +49,8 @@ stays four blocks: flattening them here would undo what the block queue is for.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref]).
+
 %% One range of one fragment object that the reader still needs.
 %%
 %% `flushed` is the next byte not yet appended to a buffer; `pos` is the next

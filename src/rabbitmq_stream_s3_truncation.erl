@@ -19,6 +19,9 @@ returned objects after it has committed the new manifest.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -export([truncate/3]).
 
 -export_type([io/0, result/0]).

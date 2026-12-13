@@ -37,6 +37,8 @@ rabbitmq_stream_s3_manifest_replica.erl) exists to guarantee:
 -include_lib("proper/include/proper.hrl").
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+
 -define(REPLICA, rabbitmq_stream_s3_manifest_replica).
 
 all() ->

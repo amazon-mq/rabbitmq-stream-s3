@@ -10,6 +10,9 @@ Shared test helpers for rabbitmq_stream_s3 CT suites.
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -compile([export_all, nowarn_export_all]).
 
 %% Default deadline for the await_offset/1,2 barriers. The reader only has to

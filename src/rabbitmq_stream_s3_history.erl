@@ -24,6 +24,26 @@ kept reset root, and the bound includes it until that root expires. See
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-export_record([manifest_history]).
+-import_record(rabbitmq_stream_s3, [manifest_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
+%% What a root records about the kept roots when old roots are kept for a grace
+%% period (time travel).
+-record #manifest_history{
+    %% The lowest offset of the first entry of any root that was kept when this
+    %% root was committed, this root included. GC deletes no group object below
+    %% it, because every group in a root's tree starts at or after the root's
+    %% first entry.
+    first :: rabbitmq_stream_s3:offset(),
+    %% The oldest kept root and the offset of its first entry.
+    oldest :: #manifest_ref{},
+    oldest_first :: rabbitmq_stream_s3:offset(),
+    %% The kept roots that a reset installed, each with the offset of its first
+    %% entry, oldest first. A reset can start below every root before it.
+    resets = [] :: [{rabbitmq_stream_s3:offset(), #manifest_ref{}}]
+}.
+
 -export([
     first_entry/1,
     on_commit/4,

@@ -31,6 +31,10 @@ counterexample.
 -include_lib("eunit/include/eunit.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref]).
+-import_record(rabbitmq_stream_s3_log_reader, [remote_location]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -define(M, rabbitmq_stream_s3_log_reader).
 
 all() ->

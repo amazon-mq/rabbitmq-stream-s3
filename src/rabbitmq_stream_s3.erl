@@ -5,6 +5,33 @@
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-export_record([fragment_ref, manifest_ref, group_ref]).
+
+%% A pointer to a fragment object. Together with the stream ID this has all
+%% the necessary info to construct the fragment's S3 key and locate the index
+%% boundary within the object.
+-record #fragment_ref{
+    offset :: rabbitmq_stream_s3:offset(),
+    uid :: rabbitmq_stream_s3:uid(),
+    size :: non_neg_integer()
+}.
+
+%% A pointer to a manifest root object. The revision is the Khepri revision the
+%% root was committed at, or would have been if its commit had succeeded.
+-record #manifest_ref{
+    epoch :: rabbitmq_stream_s3:epoch(),
+    uid :: rabbitmq_stream_s3:uid(),
+    revision = 0 :: non_neg_integer()
+}.
+
+%% A pointer to a group object. Together with the stream ID this has all of
+%% the necessary info to create the group's object key.
+-record #group_ref{
+    offset :: rabbitmq_stream_s3:offset(),
+    kind :: rabbitmq_stream_s3:kind(),
+    uid :: rabbitmq_stream_s3:uid()
+}.
+
 -doc """
 A unique, randomly generated ID.
 

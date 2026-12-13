@@ -15,6 +15,10 @@ parent that the roots at the next revision name.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [root_meta, manifest]).
+
 -export([
     history/3,
     history_for/2,
