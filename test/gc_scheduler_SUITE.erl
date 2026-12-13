@@ -51,7 +51,11 @@ end_per_testcase(Testcase, Config) ->
     %% the testcase before it released the lock, so a leaked holder cannot
     %% outlive the case. release_lock/0 is idempotent and the node may already
     %% be gone, so ignore any error.
-    catch rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, release_lock, []),
+    try
+        rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, release_lock, [])
+    catch
+        _:_ -> ok
+    end,
     Config1 = rabbit_ct_helpers:run_steps(
         Config,
         rabbit_ct_broker_helpers:teardown_steps()

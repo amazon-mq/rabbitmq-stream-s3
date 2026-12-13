@@ -154,7 +154,7 @@ cleanup_callers(State) ->
     maps:foreach(
         fun
             (_CallerId, idle) -> ok;
-            (_CallerId, {busy, Pid}) -> catch exit(Pid, kill)
+            (_CallerId, {busy, Pid}) -> exit(Pid, kill)
         end,
         State
     ).
@@ -365,7 +365,7 @@ fake_usable(Conn) ->
     is_process_alive(Conn).
 
 fake_close(Conn) ->
-    catch exit(Conn, kill),
+    exit(Conn, kill),
     ok.
 
 %% ------------------------------------------------------------------

@@ -165,13 +165,21 @@ init_per_testcase(TestCase, Config) ->
 end_per_testcase(_TestCase, Config) ->
     %% Stop the writer if still running (cascades to replica reader).
     WriterCfg = ?config(writer_cfg, Config),
-    catch osiris_writer:stop(WriterCfg),
+    try
+        osiris_writer:stop(WriterCfg)
+    catch
+        _:_ -> ok
+    end,
     %% Restore the default API backend in case a test swapped in the fault
     %% backend, and drop any armed fault rules.
     application:set_env(
         rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fs
     ),
-    catch rabbitmq_stream_s3_api_fault:reset(),
+    try
+        rabbitmq_stream_s3_api_fault:reset()
+    catch
+        _:_ -> ok
+    end,
     %% Clean up any per-test app env overrides.
     application:unset_env(rabbitmq_stream_s3, fragment_target_size),
     application:unset_env(rabbitmq_stream_s3, persist_threshold),
@@ -796,8 +804,12 @@ lost_transfer_result_recovered_by_deadline(Config) ->
             ct:fail("governor interceptor never received a resubmission")
         end
     after
-        catch unregister(rabbitmq_stream_s3_governor),
-        catch exit(Interceptor, kill),
+        try
+            unregister(rabbitmq_stream_s3_governor)
+        catch
+            error:badarg -> ok
+        end,
+        exit(Interceptor, kill),
         %% Restore the real governor for subsequent tests.
         {ok, _} = supervisor:restart_child(
             rabbitmq_stream_s3_sup, rabbitmq_stream_s3_governor

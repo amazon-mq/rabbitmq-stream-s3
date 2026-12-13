@@ -128,12 +128,20 @@ init_per_testcase(TestCase, Config) ->
 
 end_per_testcase(_TestCase, Config) ->
     WriterCfg = ?config(writer_cfg, Config),
-    catch osiris_writer:stop(WriterCfg),
+    try
+        osiris_writer:stop(WriterCfg)
+    catch
+        _:_ -> ok
+    end,
     %% Restore the default API backend if a test swapped in the fault backend.
     application:set_env(
         rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fs
     ),
-    catch rabbitmq_stream_s3_api_fault:reset(),
+    try
+        rabbitmq_stream_s3_api_fault:reset()
+    catch
+        _:_ -> ok
+    end,
     %% Restore the default prefetch sizing if a test shrank it, including the
     %% copy published at boot; see `pipeline_within_fragments/0`.
     application:unset_env(rabbitmq_stream_s3, prefetch_request_size),

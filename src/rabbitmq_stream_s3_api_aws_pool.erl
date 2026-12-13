@@ -882,6 +882,6 @@ test_open() ->
     {ok, Pid}.
 
 test_close(Conn) ->
-    catch exit(Conn, kill),
+    true = exit(Conn, kill),
     ok.
 -endif.

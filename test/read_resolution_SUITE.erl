@@ -61,7 +61,11 @@ init_per_suite(Config) ->
     [{manifest_replica, Pid} | Config].
 
 end_per_suite(Config) ->
-    catch gen_server:stop(?config(manifest_replica, Config)),
+    try
+        gen_server:stop(?config(manifest_replica, Config))
+    catch
+        _:_ -> ok
+    end,
     Config.
 
 %% =========================================================================

@@ -344,9 +344,21 @@ open_conn() ->
 
 -spec teardown() -> ok.
 teardown() ->
-    catch gen_server:stop(rabbitmq_stream_s3_general_pool),
-    catch gen_server:stop(rabbitmq_stream_s3_upload_pool),
-    catch gen_server:stop(rabbitmq_stream_s3_api_aws),
+    try
+        gen_server:stop(rabbitmq_stream_s3_general_pool)
+    catch
+        _:_ -> ok
+    end,
+    try
+        gen_server:stop(rabbitmq_stream_s3_upload_pool)
+    catch
+        _:_ -> ok
+    end,
+    try
+        gen_server:stop(rabbitmq_stream_s3_api_aws)
+    catch
+        _:_ -> ok
+    end,
     ok.
 
 %% ------------------------------------------------------------------
@@ -530,7 +542,11 @@ measure(#{fragments := {Stream, [First | _] = Fragments}, opts := Opts} = Args) 
     %% scenario drops every connection, and a reader still draining into one
     %% would log errors that belong to no measurement.
     MRef = erlang:monitor(process, Reader),
-    catch rabbitmq_stream_s3_remote_reader:stop(Reader),
+    try
+        rabbitmq_stream_s3_remote_reader:stop(Reader)
+    catch
+        _:_ -> ok
+    end,
     receive
         {'DOWN', MRef, process, Reader, _} -> ok
     after 5000 -> erlang:demonitor(MRef, [flush])
@@ -673,12 +689,15 @@ target_gauge() ->
 %% and the name is not in it: a renamed metric otherwise reads as a column of
 %% zeroes for as long as it takes someone to notice, which was one release.
 gauge(Name) ->
-    case catch seshat:format(rabbitmq_stream_s3) of
+    try seshat:format(rabbitmq_stream_s3) of
         #{Name := #{values := Values}} ->
             lists:sum(maps:values(Values));
         #{} = Formatted when map_size(Formatted) > 0 ->
             error({unknown_gauge, Name});
         _ ->
+            0
+    catch
+        _:_ ->
             0
     end.
 

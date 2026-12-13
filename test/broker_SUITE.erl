@@ -419,7 +419,11 @@ plugin_crash_keeps_log_reader(Config) ->
     %% without the plugin, so `first' fails closed.
     {ok, S2, C3} = stream_test_utils:connect(Config, Idx),
     ?assertError(_, stream_test_utils:subscribe(S2, C3, QName, 1, 10000, #{}, first)),
-    catch gen_tcp:close(S2),
+    try
+        gen_tcp:close(S2)
+    catch
+        _:_ -> ok
+    end,
 
     %% Starting the plugin again re-attaches the stream.
     ok = rabbit_ct_broker_helpers:rpc(Config, WriterNode, application, start, [rabbitmq_stream_s3]),
@@ -780,7 +784,11 @@ connect_subscribe_first_retry(Config, Idx, QName, Attempts) ->
                 {S, C1, SubId}
         catch
             _:_ ->
-                catch gen_tcp:close(S),
+                try
+                    gen_tcp:close(S)
+                catch
+                    _:_ -> ok
+                end,
                 error(subscribe_failed)
         end
     catch

@@ -80,7 +80,7 @@ cleanup_member_pids(State) ->
         fun(_StreamId, SM) ->
             case maps:get(pid, SM) of
                 undefined -> ok;
-                P when is_pid(P) -> catch exit(P, kill)
+                P when is_pid(P) -> exit(P, kill)
             end
         end,
         State

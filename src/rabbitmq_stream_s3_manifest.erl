@@ -631,20 +631,32 @@ a group object.
 """.
 -spec clear_group_cache(stream_id(), #group_ref{}) -> ok.
 clear_group_cache(StreamId, #group_ref{} = GroupRef) ->
-    _ = catch ets:match_delete(?FIRST_GROUPS, {StreamId, {GroupRef, '_'}}),
-    ok.
+    try
+        true = ets:match_delete(?FIRST_GROUPS, {StreamId, {GroupRef, '_'}}),
+        ok
+    catch
+        error:badarg -> ok
+    end.
 
 -doc "Remove any cached group for a stream. Called on stream termination.".
 -spec evict_group_cache(stream_id()) -> ok.
 evict_group_cache(StreamId) ->
-    _ = catch ets:delete(?FIRST_GROUPS, StreamId),
-    ok.
+    try
+        true = ets:delete(?FIRST_GROUPS, StreamId),
+        ok
+    catch
+        error:badarg -> ok
+    end.
 
 %% Cache only plain groups (not kilo/mega). The first group is the hot path
 %% for retention and is immutable once written.
 maybe_cache_group(StreamId, #group_ref{kind = ?MANIFEST_KIND_GROUP} = GroupRef, Entries) ->
-    _ = catch ets:insert(?FIRST_GROUPS, {StreamId, {GroupRef, Entries}}),
-    ok;
+    try
+        true = ets:insert(?FIRST_GROUPS, {StreamId, {GroupRef, Entries}}),
+        ok
+    catch
+        error:badarg -> ok
+    end;
 maybe_cache_group(_, _, _) ->
     ok.
 

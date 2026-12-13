@@ -1571,7 +1571,7 @@ resolve_manifest(StreamId) ->
     FromStore = fun() -> resolve_manifest_from_store(StreamId) end,
     rabbitmq_stream_s3_manifest_replica:with_manifest(StreamId, #{
         resolved => fun(M) ->
-            case classify_cache_result(M, catch rabbitmq_stream_s3_db:get(StreamId)) of
+            case classify_cache_result(M, get_metadata(StreamId)) of
                 {ok, _} = Ok -> Ok;
                 resolve_from_store -> resolve_manifest_from_store(StreamId)
             end
@@ -1600,7 +1600,8 @@ resolve_manifest(StreamId) ->
 %% authoritative store resolution, which is correct. The writer's own node
 %% keeps a current cached revision (persist_complete stamps it), so its
 %% legitimate cache hits are still served without an object-store GET.
--spec classify_cache_result(#manifest{}, term()) -> {ok, #manifest{}} | resolve_from_store.
+-spec classify_cache_result(#manifest{}, metadata_result()) ->
+    {ok, #manifest{}} | resolve_from_store.
 classify_cache_result(#manifest{revision = Rev} = M, {ok, #{revision := Rev}}) ->
     %% Cache revision matches the committed revision: trust it.
     {ok, M};
@@ -1622,17 +1623,28 @@ classify_cache_result(#manifest{}, _MetadataUnavailable) ->
 %% local log and orphan the real remote objects (Local authority).
 -spec resolve_manifest_from_store(stream_id()) -> {ok, #manifest{}} | {retry, term()}.
 resolve_manifest_from_store(StreamId) ->
-    classify_store_result(catch rabbitmq_stream_s3_db:get(StreamId), StreamId).
+    classify_store_result(get_metadata(StreamId), StreamId).
+
+-type metadata_result() :: {ok, rabbitmq_stream_s3_db:entry()} | {error, term()}.
+
+%% Look up the stream's metadata, turning an exception into an error so that
+%% the classifiers treat it like any other unavailable store.
+-spec get_metadata(stream_id()) -> metadata_result().
+get_metadata(StreamId) ->
+    try
+        rabbitmq_stream_s3_db:get(StreamId)
+    catch
+        Class:Reason:Stacktrace -> {error, {Class, Reason, Stacktrace}}
+    end.
 
 %% Decide what a metadata-store lookup means for manifest resolution. Split out
 %% (with classify_object_result/3) so the classification is unit-testable
 %% without a real store.
--spec classify_store_result(term(), stream_id()) -> {ok, #manifest{}} | {retry, term()}.
+-spec classify_store_result(metadata_result(), stream_id()) -> {ok, #manifest{}} | {retry, term()}.
 classify_store_result({ok, #{uid := Uid, epoch := Epoch, revision := Rev}}, StreamId) ->
     Ref = #manifest_ref{revision = Rev, epoch = Epoch, uid = Uid},
     Key = rabbitmq_stream_s3:manifest_key(StreamId, Ref),
     case classify_object_result(rabbitmq_stream_s3_api:get(Key, #{}), Rev, Key) of
-        {ok, #manifest{revision = 0} = Manifest} -> {ok, Manifest};
         {ok, #manifest{} = Manifest} -> {ok, Manifest#manifest{ref = Ref}};
         Retry -> Retry
     end;
@@ -1642,10 +1654,7 @@ classify_store_result({error, not_found}, _StreamId) ->
 classify_store_result({error, Reason}, _StreamId) ->
     %% The metadata store errored. We cannot tell whether this stream is new or
     %% has a manifest, so we must not assume empty.
-    {retry, {metadata_unavailable, Reason}};
-classify_store_result(Other, _StreamId) ->
-    %% A `catch`-ed exception from the store lookup.
-    {retry, {metadata_unavailable, Other}}.
+    {retry, {metadata_unavailable, Reason}}.
 
 %% Decide what an object-store GET of the manifest object means, given the
 %% Khepri revision that referenced it.
@@ -3131,10 +3140,10 @@ classify_store_result_transient_error_retries_test() ->
         {retry, {metadata_unavailable, timeout}},
         classify_store_result({error, timeout}, <<"s">>)
     ),
-    %% A caught exception (the `catch` returns a non-tuple or {'EXIT', _}).
+    %% An exception raised by the store lookup.
     ?assertMatch(
-        {retry, {metadata_unavailable, _}},
-        classify_store_result({'EXIT', {badarg, []}}, <<"s">>)
+        {retry, {metadata_unavailable, {exit, noproc, []}}},
+        classify_store_result({error, {exit, noproc, []}}, <<"s">>)
     ).
 
 %% A genuinely absent metadata node resolves to an empty manifest.
@@ -3294,7 +3303,7 @@ classify_cache_result_ahead_revision_resolves_from_store_test() ->
 classify_cache_result_metadata_unavailable_resolves_from_store_test() ->
     M = #manifest{next_offset = 50, revision = 7},
     ?assertEqual(resolve_from_store, classify_cache_result(M, {error, timeout})),
-    ?assertEqual(resolve_from_store, classify_cache_result(M, {'EXIT', {badarg, []}})).
+    ?assertEqual(resolve_from_store, classify_cache_result(M, {error, {exit, noproc, []}})).
 
 %% Build a minimal state whose live local log first offset and manifest
 %% next_offset are set to the given values, for exercising local_log_ahead/1.
