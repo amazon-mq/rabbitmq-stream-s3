@@ -1014,7 +1014,7 @@ look_ahead_iterator(StreamId, Iterator) ->
 %% needed to: the core arms the pool clock and asks again, which is both cheaper
 %% than waiting here and quicker to notice that the pool has freed up.
 look_ahead_group_fun(StreamId) ->
-    rabbitmq_stream_s3_manifest:get_group_fun(StreamId, #{
+    rabbitmq_stream_s3_group_store:get_group_fun(StreamId, #{
         timeout => ?LOOK_AHEAD_GROUP_TIMEOUT_MS, retries => 0
     }).
 

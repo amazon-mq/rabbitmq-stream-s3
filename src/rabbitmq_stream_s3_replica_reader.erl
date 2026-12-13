@@ -741,7 +741,7 @@ terminate(
     _ = close_log(State),
     ok = delete_metrics(MetricsId),
     rabbitmq_stream_s3_registry:unregister_name({StreamId, node()}),
-    rabbitmq_stream_s3_manifest:evict_group_cache(StreamId),
+    rabbitmq_stream_s3_group_store:evict_group_cache(StreamId),
     %% On the writer node the manifest cache row is written by put_manifest and
     %% has no osiris member registered to monitor it, so it is released here
     %% when the stream is being torn down. `stopping` is set only when the
@@ -1523,7 +1523,7 @@ spawn_group_retention(Manifest, Retention, Now, StreamId, State) ->
     Self = self(),
     #state{tasks = Tasks0, task_io = Io} = State,
     Gen = rabbitmq_stream_s3_replica_reader_tasks:generation(Tasks0),
-    GetGroupFun = rabbitmq_stream_s3_manifest:get_cached_group_fun(StreamId),
+    GetGroupFun = rabbitmq_stream_s3_group_store:get_cached_group_fun(StreamId),
     {Pid, MonRef} = spawn_monitor(fun() ->
         logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_STREAM_S3}),
         Result =
@@ -1826,7 +1826,7 @@ plan(
             %% A group that cannot be read would leave its children unlisted
             %% and leaked, so the reset fails and is retried instead. A group
             %% that is gone was deleted by retention along with its children.
-            GetGroup = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+            GetGroup = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
             Strict = fun(GroupRef) ->
                 case GetGroup(GroupRef) of
                     {ok, _} = Ok -> Ok;
@@ -1860,7 +1860,7 @@ kept_epochs(#manifest{epochs = Epochs}, LeaderEpochs) ->
 
 truncation_io(StreamId) ->
     #{
-        get_group => rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+        get_group => rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
         read_index => fun(#fragment_ref{size = Size} = Ref) ->
             Key = rabbitmq_stream_s3:fragment_key(StreamId, Ref),
             rabbitmq_stream_s3_api:get_range(Key, {?SEGMENT_HEADER_B + Size, undefined})
@@ -3106,7 +3106,7 @@ on_remote_retention_deleted(Refs, StreamId, State) ->
             (#fragment_ref{}, Acc) ->
                 maps:update_with(?C_FRAGMENTS_DELETED, fun(N) -> N + 1 end, 1, Acc);
             (#group_ref{kind = group} = GroupRef, Acc) ->
-                rabbitmq_stream_s3_manifest:clear_group_cache(StreamId, GroupRef),
+                rabbitmq_stream_s3_group_store:clear_group_cache(StreamId, GroupRef),
                 maps:update_with(?C_GROUPS_DELETED, fun(N) -> N + 1 end, 1, Acc);
             (#group_ref{kind = kilo_group}, Acc) ->
                 maps:update_with(?C_KILO_GROUPS_DELETED, fun(N) -> N + 1 end, 1, Acc);

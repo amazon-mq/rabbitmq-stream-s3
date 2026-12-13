@@ -1225,7 +1225,7 @@ check_remote_timeline(StreamId, Last) ->
     stream_id()
 ) -> {ok, #remote_location{}} | {error, any()}.
 find_position(Spec, #manifest{} = Manifest, StreamId) ->
-    GetGroupFun = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+    GetGroupFun = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
     case rabbitmq_stream_s3_manifest:find_fragment(Manifest#manifest.entries, Spec, GetGroupFun) of
         {ok, #fragment_ref{offset = FragmentOffset, uid = Uid, size = Size} = FragRef} ->
             %% Download the index from the fragment to find the exact chunk position.
@@ -1355,7 +1355,7 @@ advance_past_current(Iterator) ->
     end.
 
 resolve_first_remote(StreamId, FirstOffset, Manifest) ->
-    GetGroupFun = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+    GetGroupFun = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
     Iterator = rabbitmq_stream_s3_fragment_iterator:init(Manifest, FirstOffset, GetGroupFun),
     Lookup = rabbitmq_stream_s3_fragment_iterator:next(Iterator),
     case resolve_first_lookup(Lookup) of

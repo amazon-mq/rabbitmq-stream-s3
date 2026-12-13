@@ -1733,7 +1733,7 @@ uploads_rebalance_into_group(Config) ->
 
     %% Read from offset 0 through the group and verify all records are readable.
     Manifest = rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId),
-    GetGroupFun = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+    GetGroupFun = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
     %% The iterator should be able to walk all fragments (descending into the group).
     AllRefs = rabbitmq_stream_s3_fragment_iterator:all_refs(Manifest, GetGroupFun),
     FragRefs = [R || #fragment_ref{} = R <- AllRefs],
@@ -2299,7 +2299,7 @@ live_fragment_offsets(StreamId) ->
     lists:sort([
         O
      || #fragment_ref{offset = O} <- rabbitmq_stream_s3_fragment_iterator:all_refs(
-            Manifest, rabbitmq_stream_s3_manifest:get_group_fun(StreamId)
+            Manifest, rabbitmq_stream_s3_group_store:get_group_fun(StreamId)
         ),
         O >= Manifest#manifest.first_offset
     ]).
