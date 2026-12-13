@@ -28,6 +28,12 @@ fmt:
 fmt-check:
 	$(verbose) $(ERLFMT) -c $(ERLFMT_FILES)
 
+# The compiler does not check fields of native records imported from another
+# module. See scripts/check_native_records.escript.
+.PHONY: check-native-records
+check-native-records: test-build
+	$(verbose) scripts/check_native_records.escript ebin test
+
 .PHONY: ct-quick
 ct-quick: test-build
 	$(verbose) mkdir -p $(CT_LOGS_DIR)

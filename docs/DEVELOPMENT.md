@@ -57,6 +57,10 @@ gmake dialyze
 
 # Cross-reference check for calls to undefined functions
 gmake xref
+
+# Field check for native records used outside the module that defines them,
+# which the compiler does not check
+gmake check-native-records
 ```
 
 ### CT logs
