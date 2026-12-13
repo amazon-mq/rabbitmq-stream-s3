@@ -44,7 +44,7 @@ With 32 bits and N competing pairs, collision probability is ~N^2/2^32. In
 practice, elections producing competing uploads at the same offset are rare,
 so 32 bits is sufficient.
 """.
--nominal uid() :: non_neg_integer().
+-nominal uid() :: 0..16#ffffffff.
 
 -doc """
 An Osiris offset: a record offset or the offset of a chunk's first record
@@ -148,8 +148,20 @@ ensure_stream_id(Name) when is_list(Name) ->
 
 -doc "Formats a UID as human-readable text".
 -spec format_uid(uid()) -> <<_:64>>.
-format_uid(Uid) when is_integer(Uid) andalso Uid >= 0 ->
+format_uid(Uid) when is_integer(Uid) andalso Uid >= 0 andalso Uid =< 16#ffffffff ->
     binary:encode_hex(<<Uid:32/unsigned>>, lowercase).
+
+%% The inverse of `format_uid/1'. Raises `badarg' for anything else, including
+%% upper case hex, which `format_uid/1' does not write.
+-spec parse_uid(binary()) -> uid().
+parse_uid(<<_:8/binary>> = Hex) ->
+    <<Uid:32/unsigned>> = binary:decode_hex(Hex),
+    case format_uid(Uid) of
+        Hex -> Uid;
+        _ -> error(badarg)
+    end;
+parse_uid(_) ->
+    error(badarg).
 
 -doc """
 Creates a basename of a file or key which corresponds to the offset with the
@@ -216,7 +228,7 @@ parse_root_filename(Filename) ->
                 {ok, #manifest_ref{
                     revision = binary_to_integer(RevBin),
                     epoch = binary_to_integer(EpochBin),
-                    uid = binary_to_integer(UidBin, 16)
+                    uid = parse_uid(UidBin)
                 }}
             catch
                 error:badarg -> error
@@ -336,7 +348,26 @@ filename_offset(Basename) when is_list(Basename) ->
 
 format_uid_test() ->
     ?assertEqual(<<"00000000">>, format_uid(0)),
+    ?assertEqual(<<"ffffffff">>, format_uid(16#ffffffff)),
+    ?assertError(function_clause, format_uid(16#100000000)),
+    ?assertError(function_clause, format_uid(-1)),
     ok.
+
+parse_uid_test() ->
+    ?assertEqual(16#0a1b2c3d, parse_uid(<<"0a1b2c3d">>)),
+    ?assertEqual(16#ffffffff, parse_uid(format_uid(16#ffffffff))),
+    ?assertError(badarg, parse_uid(<<"0A1B2C3D">>)),
+    ?assertError(badarg, parse_uid(<<"-1">>)),
+    ?assertError(badarg, parse_uid(<<"0a1b2c3d4">>)),
+    ?assertError(badarg, parse_uid(<<"0a1b2c3g">>)).
+
+parse_root_filename_rejects_malformed_uids_test() ->
+    ?assertMatch(
+        {ok, #manifest_ref{revision = 7, epoch = 3, uid = 16#aabb0011}},
+        parse_root_filename(<<"root.00000000000000000007.3.aabb0011.manifest">>)
+    ),
+    ?assertEqual(error, parse_root_filename(<<"root.7.3.-1.manifest">>)),
+    ?assertEqual(error, parse_root_filename(<<"root.7.3.aabb00112.manifest">>)).
 
 index_file_offset_test() ->
     %% Relative? Absolute? No directory at all? Doesn't matter. The answer
