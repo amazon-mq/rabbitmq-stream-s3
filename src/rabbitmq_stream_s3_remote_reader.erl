@@ -27,7 +27,7 @@ synchronous feedback is generated.
 
 -import_record(rabbitmq_stream_s3, [fragment_ref]).
 -import_record(rabbitmq_stream_s3_log_reader, [remote_location]).
--import_record(rabbitmq_stream_s3_manifest, [manifest]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
 
 -behaviour(gen_server).
 
@@ -1129,7 +1129,9 @@ pool_busy_short_circuits_the_rest_of_a_batch_test() ->
     Manifest = #manifest{
         first_offset = 0,
         next_offset = 1,
-        entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, 100_000, 1)
+        entries = rabbitmq_stream_s3_manifest:entries([
+            #entry{offset = 0, first_timestamp = 0, last_timestamp = 0, size = 100_000, uid = 1}
+        ])
     },
     Iterator = rabbitmq_stream_s3_fragment_iterator:init(
         Manifest, 0, fun(_) -> {error, not_found} end
@@ -1236,11 +1238,13 @@ call_timeout_exceeds_the_deadline_at_every_size_test() ->
 %% land on G, not skip it (issue #397). A 404'd fragment that the manifest still
 %% lists is reported missing rather than skipped.
 refresh_reads_a_new_fragment_at_the_404_offset_test() ->
-    Entry = fun(Offset, Uid) -> ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_FRAGMENT, 100, Uid) end,
+    Entry = fun(Offset, Uid) ->
+        #entry{offset = Offset, first_timestamp = 0, last_timestamp = 0, size = 100, uid = Uid}
+    end,
     Manifest = #manifest{
         first_offset = 0,
         next_offset = 300,
-        entries = <<(Entry(0, 1))/binary, (Entry(100, 3))/binary, (Entry(200, 4))/binary>>
+        entries = rabbitmq_stream_s3_manifest:entries([Entry(0, 1), Entry(100, 3), Entry(200, 4)])
     },
     First = fun(NotFound) ->
         {ok, #fragment_ref{offset = O, uid = U}, _} =

@@ -28,7 +28,7 @@
 %% the necessary info to create the group's object key.
 -record #group_ref{
     offset :: rabbitmq_stream_s3:offset(),
-    kind :: rabbitmq_stream_s3:kind(),
+    kind :: rabbitmq_stream_s3:group_kind(),
     uid :: rabbitmq_stream_s3:uid()
 }.
 
@@ -71,25 +71,11 @@ This identifies an object. Typically keys look like Unix paths, for example
 -type key() :: binary().
 
 -doc """
-An entry in the entries array of a manifest.
-
-This binary representation is the same for the root manifest and all kinds of
-groups. See the `?ENTRY` macro for more.
+What a manifest entry points to: a fragment, or a group object. A group holds
+fragments, a kilo-group holds groups and a mega-group holds kilo-groups.
 """.
--type entry() :: <<_:(?ENTRY_B * 8)>>.
--doc """
-An array of `entry()`s.
-
-These are always sorted by offset ascending, and these arrays can be searched
-efficiently using the `rabbitmq_stream_s3_array` module.
-""".
--type entries() :: <<_:_*(?ENTRY_B * 8)>>.
-
--type kind() ::
-    ?MANIFEST_KIND_FRAGMENT
-    | ?MANIFEST_KIND_GROUP
-    | ?MANIFEST_KIND_KILO_GROUP
-    | ?MANIFEST_KIND_MEGA_GROUP.
+-type kind() :: fragment | group_kind().
+-type group_kind() :: group | kilo_group | mega_group.
 
 -type milliseconds() :: non_neg_integer().
 
@@ -107,9 +93,8 @@ efficiently using the `rabbitmq_stream_s3_array` module.
     epoch/0,
     byte_offset/0,
     key/0,
-    entry/0,
-    entries/0,
     kind/0,
+    group_kind/0,
     milliseconds/0,
     retention_spec/0,
     range/0
@@ -253,16 +238,16 @@ group_key(StreamId, #group_ref{uid = Uid, kind = Kind, offset = Offset}) ->
     manifest_key(StreamId, pad_zeroes(Offset), Uid, group_name(Kind)).
 
 %% TODO: this should be private.
--spec group_name(kind()) -> binary().
-group_name(?MANIFEST_KIND_GROUP) -> <<"group">>;
-group_name(?MANIFEST_KIND_KILO_GROUP) -> <<"kgroup">>;
-group_name(?MANIFEST_KIND_MEGA_GROUP) -> <<"mgroup">>.
+-spec group_name(group_kind()) -> binary().
+group_name(group) -> <<"group">>;
+group_name(kilo_group) -> <<"kgroup">>;
+group_name(mega_group) -> <<"mgroup">>.
 
 -doc "Returns next largest group above the given group".
--spec next_group(kind()) -> kind().
-next_group(?MANIFEST_KIND_FRAGMENT) -> ?MANIFEST_KIND_GROUP;
-next_group(?MANIFEST_KIND_GROUP) -> ?MANIFEST_KIND_KILO_GROUP;
-next_group(?MANIFEST_KIND_KILO_GROUP) -> ?MANIFEST_KIND_MEGA_GROUP.
+-spec next_group(kind()) -> group_kind().
+next_group(fragment) -> group;
+next_group(group) -> kilo_group;
+next_group(kilo_group) -> mega_group.
 
 -doc "Returns the key for the given fragment ref".
 -spec fragment_key(stream_id(), #fragment_ref{}) -> key().

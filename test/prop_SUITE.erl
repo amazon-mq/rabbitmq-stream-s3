@@ -31,7 +31,7 @@ Covers:
 
 -import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
 -import_record(rabbitmq_stream_s3_log_reader, [remote_location]).
--import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest, edit]).
 
 all() ->
     [
@@ -158,7 +158,7 @@ prop_truncate_edit_advances_first_offset() ->
         {Manifest, NumToRemove},
         gen_manifest_and_truncation(),
         begin
-            NumEntries = byte_size(Manifest#manifest.entries) div ?ENTRY_B,
+            NumEntries = rabbitmq_stream_s3_manifest:num_entries(Manifest#manifest.entries),
             case NumToRemove < NumEntries of
                 true ->
                     Final = apply_truncation(NumToRemove, Manifest),
@@ -178,7 +178,7 @@ prop_truncate_edit_shrinks_total_size() ->
         {Manifest, NumToRemove},
         gen_manifest_and_truncation(),
         begin
-            NumEntries = byte_size(Manifest#manifest.entries) div ?ENTRY_B,
+            NumEntries = rabbitmq_stream_s3_manifest:num_entries(Manifest#manifest.entries),
             case NumToRemove < NumEntries of
                 true ->
                     Final = apply_truncation(NumToRemove, Manifest),
@@ -680,28 +680,23 @@ run_ops_with_retention([retention | Rest], State0, Offset, Rev, Threshold, Edits
     %% total_size overcounting - a malformed manifest. Group-removal accounting
     %% is covered in replica_reader_core_SUITE.
     Manifest = rabbitmq_stream_s3_replica_reader_core:manifest(State0),
-    Entries = Manifest#manifest.entries,
-    FirstIsFragment =
-        case Entries of
-            <<_:64, _:64/signed, _:64/signed, ?MANIFEST_KIND_FRAGMENT:8, _/binary>> -> true;
-            _ -> false
-        end,
-    case byte_size(Entries) > ?ENTRY_B andalso FirstIsFragment of
-        true ->
+    case rabbitmq_stream_s3_manifest:entry_list(Manifest#manifest.entries) of
+        [
+            #entry{kind = fragment, size = Size},
+            #entry{
+                offset = NewFirstOff, first_timestamp = NewFirstTs, last_timestamp = NewFirstLTs
+            }
+            | _
+        ] ->
             %% Remove the first entry.
-            <<_:64, _:64/signed, _:64/signed, _:8, Size:40, _:32, _/binary>> =
-                Manifest#manifest.entries,
-            <<_:?ENTRY_B/binary, NewFirst/binary>> = Manifest#manifest.entries,
-            <<NewFirstOff:64, NewFirstTs:64/signed, NewFirstLTs:64/signed, _/binary>> = NewFirst,
             RetEdit = #edit{
                 first_offset = NewFirstOff,
                 first_timestamp = NewFirstTs,
                 first_last_timestamp = NewFirstLTs,
                 next_offset = undefined,
                 size = -Size,
-                entries = <<>>,
                 pos = 0,
-                len = ?ENTRY_B
+                len = 1
             },
             {S1, Effects} = rabbitmq_stream_s3_replica_reader_core:retention_complete(
                 RetEdit, State0
@@ -709,7 +704,7 @@ run_ops_with_retention([retention | Rest], State0, Offset, Rev, Threshold, Edits
             %% Drain any persist that triggered.
             {S2, NewRev, NewEdits} = maybe_drain_persist(S1, Effects, Rev),
             run_ops_with_retention(Rest, S2, Offset, NewRev, Threshold, Edits ++ NewEdits);
-        false ->
+        _ ->
             %% Skip retention if only one entry (must keep at least one).
             run_ops_with_retention(Rest, State0, Offset, Rev, Threshold, Edits)
     end.
@@ -1179,8 +1174,8 @@ build_manifest(Frags) ->
     {FirstOff, FirstTs, FirstLastTs, _, _} = hd(Frags),
     {_, _, _, NextOff, _} = lists:last(Frags),
     TotalSize = lists:sum([S || {_, _, _, _, S} <- Frags]),
-    Entries = iolist_to_binary([
-        ?ENTRY(O, FTs, LTs, ?MANIFEST_KIND_FRAGMENT, Size, 0)
+    Entries = rabbitmq_stream_s3_manifest:entries([
+        #entry{offset = O, first_timestamp = FTs, last_timestamp = LTs, size = Size, uid = 0}
      || {O, FTs, LTs, _, Size} <- Frags
     ]),
     #manifest{
@@ -1195,7 +1190,7 @@ build_manifest(Frags) ->
 apply_appends(Fragments, Manifest) ->
     lists:foldl(
         fun({Offset, FTs, LTs, NextOff, Size}, M) ->
-            Entry = ?ENTRY(Offset, FTs, LTs, ?MANIFEST_KIND_FRAGMENT, Size, 0),
+            Entry = rabbitmq_stream_s3_test_helpers:one_entry(Offset, FTs, LTs, fragment, Size, 0),
             Edit = #edit{
                 first_offset =
                     case M#manifest.next_offset of
@@ -1215,7 +1210,7 @@ apply_appends(Fragments, Manifest) ->
                 next_offset = NextOff,
                 size = Size,
                 entries = Entry,
-                pos = byte_size(M#manifest.entries),
+                pos = rabbitmq_stream_s3_manifest:num_entries(M#manifest.entries),
                 len = 0
             },
             rabbitmq_stream_s3_manifest:apply_edit(Edit, M)
@@ -1225,41 +1220,36 @@ apply_appends(Fragments, Manifest) ->
     ).
 
 apply_truncation(NumToRemove, Manifest) ->
-    Entries = Manifest#manifest.entries,
-    Len = NumToRemove * ?ENTRY_B,
-    %% Compute the size being removed.
-    Removed = binary:part(Entries, 0, Len),
-    RemovedSize = sum_entry_sizes(Removed),
-    %% New first entry.
-    Remaining = binary:part(Entries, Len, byte_size(Entries) - Len),
-    ?ENTRY(NewFirstOff, NewFirstTs, NewFirstLastTs, _, _, _, _) = Remaining,
+    {Removed, Remaining} = lists:split(
+        NumToRemove, rabbitmq_stream_s3_manifest:entry_list(Manifest#manifest.entries)
+    ),
+    RemovedSize = lists:sum([Size || #entry{size = Size} <- Removed]),
+    [
+        #entry{
+            offset = NewFirstOff, first_timestamp = NewFirstTs, last_timestamp = NewFirstLastTs
+        }
+        | _
+    ] = Remaining,
     Edit = #edit{
         first_offset = NewFirstOff,
         first_timestamp = NewFirstTs,
         first_last_timestamp = NewFirstLastTs,
         next_offset = undefined,
         size = -RemovedSize,
-        entries = <<>>,
         pos = 0,
-        len = Len
+        len = NumToRemove
     },
     rabbitmq_stream_s3_manifest:apply_edit(Edit, Manifest).
 
 apply_op({append, Frags}, Manifest) ->
     apply_appends(Frags, Manifest).
 
-sum_entry_sizes(<<>>) ->
-    0;
-sum_entry_sizes(?ENTRY(_O, _FTs, _LTs, _Kind, Size, _Uid, Rest)) ->
-    Size + sum_entry_sizes(Rest).
+sum_entry_sizes(Entries) ->
+    lists:sum([Size || #entry{size = Size} <- rabbitmq_stream_s3_manifest:entry_list(Entries)]).
 
-entries_sorted_by_offset(<<>>) ->
-    true;
-entries_sorted_by_offset(Entries) when byte_size(Entries) =:= ?ENTRY_B ->
-    true;
-entries_sorted_by_offset(?ENTRY(O1, _, _, _, _, _, Rest)) ->
-    ?ENTRY(O2, _, _, _, _, _, _) = Rest,
-    O1 < O2 andalso entries_sorted_by_offset(Rest).
+entries_sorted_by_offset(Entries) ->
+    Offsets = [O || #entry{offset = O} <- rabbitmq_stream_s3_manifest:entry_list(Entries)],
+    Offsets =:= lists:usort(Offsets).
 
 build_assembly(Chunks) ->
     build_assembly_with_target(999_999_999, Chunks).
@@ -1531,7 +1521,7 @@ prop_find_fragment_timestamp() ->
             Entries = fragments_to_entries(Fragments),
             GetGroup = fun(_) -> erlang:error(no_groups) end,
             FindFragment = fun(Ts) ->
-                {ok, #fragment_ref{offset = Offset}} = rabbitmq_stream_s3_log_reader:find_fragment(
+                {ok, #fragment_ref{offset = Offset}} = rabbitmq_stream_s3_manifest:find_fragment(
                     Entries, {timestamp, Ts}, GetGroup
                 ),
                 Offset
@@ -1595,8 +1585,8 @@ gen_fragments() ->
     ).
 
 fragments_to_entries(Fragments) ->
-    iolist_to_binary([
-        ?ENTRY(O, FTs, LTs, ?MANIFEST_KIND_FRAGMENT, 200, 0)
+    rabbitmq_stream_s3_manifest:entries([
+        #entry{offset = O, first_timestamp = FTs, last_timestamp = LTs, size = 200, uid = 0}
      || {O, FTs, LTs} <- Fragments
     ]).
 
@@ -1683,7 +1673,7 @@ prop_remote_reader_core_no_crash() ->
             Manifest = #manifest{
                 first_offset = 0,
                 next_offset = 200,
-                entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, 1_000_000, 1)
+                entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 0, 0, fragment, 1_000_000, 1)
             },
             GetGroupFun = fun(_) -> {error, not_found} end,
             Iterator0 = rabbitmq_stream_s3_fragment_iterator:init(Manifest, 0, GetGroupFun),
@@ -1723,7 +1713,7 @@ prop_remote_reader_core_reply_size_bounded() ->
             Manifest = #manifest{
                 first_offset = 0,
                 next_offset = 200,
-                entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, FragSize, 1)
+                entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 0, 0, fragment, FragSize, 1)
             },
             GetGroupFun = fun(_) -> {error, not_found} end,
             Iterator0 = rabbitmq_stream_s3_fragment_iterator:init(Manifest, 0, GetGroupFun),
@@ -1836,7 +1826,9 @@ gen_rrc_iterator_refreshed_event() ->
                 Manifest = #manifest{
                     first_offset = Offset,
                     next_offset = Offset + 1,
-                    entries = ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_FRAGMENT, Size, Uid)
+                    entries = rabbitmq_stream_s3_test_helpers:one_entry(
+                        Offset, 0, 0, fragment, Size, Uid
+                    )
                 },
                 GetGroupFun = fun(_) -> {error, not_found} end,
                 Iterator0 = rabbitmq_stream_s3_fragment_iterator:init(
@@ -1926,7 +1918,7 @@ prop_remote_reader_core_reply_bytes_exact() ->
             Manifest = #manifest{
                 first_offset = 0,
                 next_offset = 200,
-                entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, FragSize, 1)
+                entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 0, 0, fragment, FragSize, 1)
             },
             GetGroupFun = fun(_) -> {error, not_found} end,
             Iterator0 = rabbitmq_stream_s3_fragment_iterator:init(Manifest, 0, GetGroupFun),
@@ -2062,7 +2054,7 @@ prop_remote_reader_core_survives_failure_interleavings() ->
             Manifest = #manifest{
                 first_offset = 0,
                 next_offset = 200,
-                entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, FragSize, 1)
+                entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 0, 0, fragment, FragSize, 1)
             },
             GetGroupFun = fun(_) -> {error, not_found} end,
             Iterator0 = rabbitmq_stream_s3_fragment_iterator:init(Manifest, 0, GetGroupFun),
@@ -2441,24 +2433,27 @@ rrc_looks_ahead_again(State0, ReadFloor, Rounds) ->
 %% The first `Failures` of those fetches fail transiently; the counter is the
 %% side channel because the fun is called from inside the core, not by the test.
 rrc_grouped_iterator([{FirstOffset, FirstSize, FirstUid} | Rest], Failures) ->
-    Groups = <<
-        <<(?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_GROUP, 0, Uid))/binary>>
+    First = #entry{
+        offset = FirstOffset,
+        first_timestamp = 0,
+        last_timestamp = 0,
+        size = FirstSize,
+        uid = FirstUid
+    },
+    Groups = [
+        #entry{offset = Offset, first_timestamp = 0, last_timestamp = 0, kind = group, uid = Uid}
      || {Offset, _, Uid} <- Rest
-    >>,
+    ],
     Manifest = #manifest{
         first_offset = FirstOffset,
         next_offset = element(1, lists:last(Rest)) + 100,
-        entries =
-            <<
-                (?ENTRY(FirstOffset, 0, 0, ?MANIFEST_KIND_FRAGMENT, FirstSize, FirstUid))/binary,
-                Groups/binary
-            >>
+        entries = rabbitmq_stream_s3_manifest:entries([First | Groups])
     },
     GetGroupFun = fun(#group_ref{offset = Offset}) ->
         case counters:get(Failures, 1) of
             0 ->
                 [{_, Size, Uid}] = [E || {O, _, _} = E <- Rest, O =:= Offset],
-                {ok, ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_FRAGMENT, Size, Uid)};
+                {ok, rabbitmq_stream_s3_test_helpers:one_entry(Offset, 0, 0, fragment, Size, Uid)};
             _ ->
                 counters:sub(Failures, 1, 1),
                 {error, slow_down}
@@ -2483,7 +2478,7 @@ prop_remote_reader_core_load_bounded() ->
             Manifest = #manifest{
                 first_offset = 0,
                 next_offset = 200,
-                entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, FragSize, 1)
+                entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 0, 0, fragment, FragSize, 1)
             },
             GetGroupFun = fun(_) -> {error, not_found} end,
             Iterator0 = rabbitmq_stream_s3_fragment_iterator:init(Manifest, 0, GetGroupFun),
@@ -2890,13 +2885,14 @@ gen_gc_classify_scenario() ->
         begin
             StreamId = <<"gc-prop-stream">>,
             LeadingOffset = 0,
-            Kind = gc_leading_kind(LeadingKind),
             %% leading_group_info reads only the first entry, so a single leading
             %% entry is a faithful manifest for building the lookup.
             Manifest = #manifest{
                 first_offset = Floor,
                 next_offset = Floor + 1,
-                entries = ?ENTRY(LeadingOffset, 0, 0, Kind, 0, LeadingUid)
+                entries = rabbitmq_stream_s3_test_helpers:one_entry(
+                    LeadingOffset, 0, 0, LeadingKind, 0, LeadingUid
+                )
             },
             Lookup = #{
                 StreamId => rabbitmq_stream_s3_gc:lookup_entry(StreamId, Epoch, Floor, Manifest)
@@ -2962,14 +2958,9 @@ gen_gc_classify_scenario() ->
         end
     ).
 
-gc_leading_kind(fragment) -> ?MANIFEST_KIND_FRAGMENT;
-gc_leading_kind(group) -> ?MANIFEST_KIND_GROUP;
-gc_leading_kind(kilo_group) -> ?MANIFEST_KIND_KILO_GROUP;
-gc_leading_kind(mega_group) -> ?MANIFEST_KIND_MEGA_GROUP.
-
 gc_group_key(StreamId, Offset, Uid) ->
     rabbitmq_stream_s3:group_key(
-        StreamId, #group_ref{offset = Offset, kind = ?MANIFEST_KIND_GROUP, uid = Uid}
+        StreamId, #group_ref{offset = Offset, kind = group, uid = Uid}
     ).
 
 %% Map an arbitrary non-negative integer to an offset strictly below the floor.
@@ -3011,8 +3002,8 @@ prop_gc_still_dangling_respects_live_manifest() ->
                 #manifest{
                     first_offset = LiveFloor,
                     next_offset = LiveFloor + 1,
-                    entries = ?ENTRY(
-                        LeadingOffset, 0, 0, ?MANIFEST_KIND_GROUP, 0, LeadingUid
+                    entries = rabbitmq_stream_s3_test_helpers:one_entry(
+                        LeadingOffset, 0, 0, group, 0, LeadingUid
                     )
                 },
                 Epoch
@@ -3175,9 +3166,15 @@ gc_expected_lookup({ok, #{epoch := CommittedEpoch}}, Cache, Writer, AllowEmpty) 
 
 gc_expected_from_cache(_CommittedEpoch, undefined, _AllowEmpty) ->
     skip;
-gc_expected_from_cache(_CommittedEpoch, {#manifest{entries = <<>>}, _}, false) ->
-    %% Cross-stream sweep skips an empty manifest regardless of its epoch.
-    skip;
+gc_expected_from_cache(CommittedEpoch, {#manifest{} = Manifest, _} = Cache, false) ->
+    case rabbitmq_stream_s3_manifest:is_empty(Manifest) of
+        true ->
+            %% Cross-stream sweep skips an empty manifest regardless of its
+            %% epoch.
+            skip;
+        false ->
+            gc_expected_from_cache(CommittedEpoch, Cache, true)
+    end;
 gc_expected_from_cache(CommittedEpoch, {#manifest{first_offset = FO}, CommittedEpoch}, _AllowEmpty) ->
     {ok, CommittedEpoch, FO};
 gc_expected_from_cache(_CommittedEpoch, {#manifest{}, _CacheEpoch}, _AllowEmpty) ->
@@ -3263,7 +3260,7 @@ gc_cache_manifest(false, FirstOffset) ->
     #manifest{
         first_offset = FirstOffset,
         next_offset = FirstOffset + 1,
-        entries = ?ENTRY(FirstOffset, 0, 0, ?MANIFEST_KIND_FRAGMENT, 0, 1)
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(FirstOffset, 0, 0, fragment, 0, 1)
     }.
 
 %% =========================================================================
@@ -3390,7 +3387,7 @@ tier_routing_put_manifest(StreamId, First, Next) ->
         #manifest{
             first_offset = First,
             next_offset = Next,
-            entries = ?ENTRY(First, 0, 0, ?MANIFEST_KIND_FRAGMENT, 0, 1)
+            entries = rabbitmq_stream_s3_test_helpers:one_entry(First, 0, 0, fragment, 0, 1)
         }
     ).
 
@@ -3498,7 +3495,9 @@ tier_config(StreamId, Local, Remote) ->
                 #manifest{
                     first_offset = RemoteFirst,
                     next_offset = RemoteNext,
-                    entries = ?ENTRY(RemoteFirst, 0, 0, ?MANIFEST_KIND_FRAGMENT, 0, 1)
+                    entries = rabbitmq_stream_s3_test_helpers:one_entry(
+                        RemoteFirst, 0, 0, fragment, 0, 1
+                    )
                 }
         end,
     ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Manifest),

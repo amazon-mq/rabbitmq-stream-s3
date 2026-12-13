@@ -386,10 +386,10 @@ This invariant is non-negotiable. Correctness takes absolute priority over the c
 
 ### Edit structure
 
-An edit describes a modification to the manifest's entries array using three fields: `pos` (byte offset into the array), `len` (bytes to remove), and `entries` (bytes to insert). This single structure handles all manifest mutations:
+An edit describes a modification to the manifest's entries array using three fields: `pos` (the position in the array, in entries), `len` (the number of entries to remove), and `entries` (the entries to insert). This single structure handles all manifest mutations:
 
-- **Append** (new fragment uploaded): `pos = byte_size(entries_array)`, `len = 0`, `entries = <new entry>`. Appends to the end.
-- **Truncate** (retention deletes oldest fragments): `pos = 0`, `len = N`, `entries = <<>>`. Removes a prefix.
+- **Append** (new fragment uploaded): `pos` is the number of entries, `len = 0`, `entries = <new entry>`. Appends to the end.
+- **Truncate** (retention deletes oldest fragments): `pos = 0`, `len = N`, no entries. Removes a prefix.
 - **Replace** (rebalancing factors fragments into a group): `pos = P`, `len = L`, `entries = <group entry>`. Splices a group pointer in place of the factored-out fragment entries.
 
 An edit also carries updated top-level metadata (`first_offset`, `next_offset`, `first_timestamp`) and a signed `size` delta (added to the manifest's `total_size`; negative for retention) so the replica can update its manifest root without recomputing from the entries array.

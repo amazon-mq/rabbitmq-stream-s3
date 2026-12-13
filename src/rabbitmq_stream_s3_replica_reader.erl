@@ -19,7 +19,7 @@ returned by the functional core module.
 
 -import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
 -import_record(rabbitmq_stream_s3_history, [manifest_history]).
--import_record(rabbitmq_stream_s3_manifest, [root_meta, manifest, edit]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, root_meta, manifest, edit]).
 
 -export([start_link/1, format_state/1, status/1, status/2]).
 -export([evaluate_local_retention/1, evaluate_local_retention/2]).
@@ -1091,32 +1091,20 @@ deletable_now(Refs, #manifest{history = History}) ->
 %% Persist (executed in spawned task)
 %% ------------------------------------------------------------------
 
--spec do_upload_group(stream_id(), rabbitmq_stream_s3:kind(), binary()) ->
+-spec do_upload_group(
+    stream_id(), rabbitmq_stream_s3:group_kind(), rabbitmq_stream_s3_manifest:entries()
+) ->
     {ok, rabbitmq_stream_s3:uid()} | {error, term()}.
 do_upload_group(StreamId, Kind, Entries) ->
     Uid = rabbitmq_stream_s3:uid(),
-    %% First offset from the first entry in the group.
-    <<FirstOffset:64/unsigned, FirstTs:64/signed, _/binary>> = Entries,
+    #entry{offset = FirstOffset} = rabbitmq_stream_s3_manifest:first_entry(Entries),
     GroupRef = #group_ref{offset = FirstOffset, kind = Kind, uid = Uid},
     Key = rabbitmq_stream_s3:group_key(StreamId, GroupRef),
-    Header = serialize_group_header(Kind, FirstOffset, FirstTs),
-    Data = <<Header/binary, Entries/binary>>,
+    Data = rabbitmq_stream_s3_manifest:serialize_group(Kind, Entries),
     case rabbitmq_stream_s3_api:put(Key, Data) of
         ok -> {ok, Uid};
         {error, _} = Err -> Err
     end.
-
-serialize_group_header(Kind, FirstOffset, FirstTs) ->
-    {Magic, Version} = group_magic(Kind),
-    <<Magic/binary, Version:32/unsigned, FirstOffset:64/unsigned, 0:64/unsigned, FirstTs:64/signed,
-        0:64/signed, 0:2/unsigned, 0:70/unsigned>>.
-
-group_magic(?MANIFEST_KIND_GROUP) ->
-    {<<?MANIFEST_GROUP_MAGIC>>, ?MANIFEST_GROUP_VERSION};
-group_magic(?MANIFEST_KIND_KILO_GROUP) ->
-    {<<?MANIFEST_KILO_GROUP_MAGIC>>, ?MANIFEST_KILO_GROUP_VERSION};
-group_magic(?MANIFEST_KIND_MEGA_GROUP) ->
-    {<<?MANIFEST_MEGA_GROUP_MAGIC>>, ?MANIFEST_MEGA_GROUP_VERSION}.
 
 -type commit() :: #{
     revision := rabbitmq_stream_s3_db:revision(),
@@ -1523,14 +1511,15 @@ on_remote_retention(Edit, Refs, StreamId, Core0, State) ->
 -spec maybe_spawn_group_retention(
     #manifest{}, [osiris:retention_spec()], integer(), stream_id(), #state{}
 ) -> #state{}.
-maybe_spawn_group_retention(
-    #manifest{entries = <<_:64, _:64/signed, _:64/signed, Kind:8, _:40, _:32, _/binary>>} =
-        Manifest,
-    Retention,
-    Now,
-    StreamId,
-    State
-) when Kind =/= ?MANIFEST_KIND_FRAGMENT ->
+maybe_spawn_group_retention(Manifest, Retention, Now, StreamId, State) ->
+    case rabbitmq_stream_s3_manifest:first_entry(Manifest#manifest.entries) of
+        #entry{kind = Kind} when Kind =/= fragment ->
+            spawn_group_retention(Manifest, Retention, Now, StreamId, State);
+        _ ->
+            State
+    end.
+
+spawn_group_retention(Manifest, Retention, Now, StreamId, State) ->
     Self = self(),
     #state{tasks = Tasks0, task_io = Io} = State,
     Gen = rabbitmq_stream_s3_replica_reader_tasks:generation(Tasks0),
@@ -1559,9 +1548,7 @@ maybe_spawn_group_retention(
         core = Core,
         tasks = Tasks,
         task_io = Io#{retention => #{mon => MonRef, pid => Pid, timer => TRef}}
-    };
-maybe_spawn_group_retention(_Manifest, _Retention, _Now, _StreamId, State) ->
-    State.
+    }.
 
 %% ------------------------------------------------------------------
 %% Reading
@@ -2738,9 +2725,9 @@ apply_retry_decisions([{drop, _Reason}], _Dir, _Meta, State) ->
 on_group_upload_completed(Kind, State) ->
     Idx =
         case Kind of
-            ?MANIFEST_KIND_GROUP -> ?C_GROUPS_CREATED;
-            ?MANIFEST_KIND_KILO_GROUP -> ?C_KILO_GROUPS_CREATED;
-            ?MANIFEST_KIND_MEGA_GROUP -> ?C_MEGA_GROUPS_CREATED;
+            group -> ?C_GROUPS_CREATED;
+            kilo_group -> ?C_KILO_GROUPS_CREATED;
+            mega_group -> ?C_MEGA_GROUPS_CREATED;
             undefined -> undefined
         end,
     case Idx of
@@ -3061,8 +3048,12 @@ apply_task_crash(retention, Reason, #state{tasks = Tasks0, cfg = #cfg{stream = S
     ),
     apply_retention_decisions(Decisions, State0#state{tasks = Tasks}).
 
+on_manifest_resolved(Manifest, State) ->
+    on_manifest_resolved(rabbitmq_stream_s3_manifest:is_empty(Manifest), Manifest, State).
+
 on_manifest_resolved(
-    #manifest{entries = <<>>} = Manifest,
+    true,
+    Manifest,
     #state{cfg = #cfg{stream = StreamId, epoch = Epoch}} = State
 ) ->
     %% A new stream, or a reset one. Its first_timestamp is the -1 sentinel,
@@ -3077,6 +3068,7 @@ on_manifest_resolved(
     ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Manifest, Epoch),
     State;
 on_manifest_resolved(
+    false,
     #manifest{first_offset = ManifestFirst, first_timestamp = ManifestFirstTs} = Manifest,
     #state{cfg = #cfg{stream = StreamId, epoch = Epoch, counter = Cnt}} = State
 ) ->
@@ -3113,12 +3105,12 @@ on_remote_retention_deleted(Refs, StreamId, State) ->
         fun
             (#fragment_ref{}, Acc) ->
                 maps:update_with(?C_FRAGMENTS_DELETED, fun(N) -> N + 1 end, 1, Acc);
-            (#group_ref{kind = ?MANIFEST_KIND_GROUP} = GroupRef, Acc) ->
+            (#group_ref{kind = group} = GroupRef, Acc) ->
                 rabbitmq_stream_s3_manifest:clear_group_cache(StreamId, GroupRef),
                 maps:update_with(?C_GROUPS_DELETED, fun(N) -> N + 1 end, 1, Acc);
-            (#group_ref{kind = ?MANIFEST_KIND_KILO_GROUP}, Acc) ->
+            (#group_ref{kind = kilo_group}, Acc) ->
                 maps:update_with(?C_KILO_GROUPS_DELETED, fun(N) -> N + 1 end, 1, Acc);
-            (#group_ref{kind = ?MANIFEST_KIND_MEGA_GROUP}, Acc) ->
+            (#group_ref{kind = mega_group}, Acc) ->
                 maps:update_with(?C_MEGA_GROUPS_DELETED, fun(N) -> N + 1 end, 1, Acc)
         end,
         #{},

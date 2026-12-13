@@ -22,11 +22,9 @@ kept reset root, and the bound includes it until that root expires. See
 `p/gc-history` for the model.
 """.
 
--include("include/rabbitmq_stream_s3.hrl").
-
 -export_record([manifest_history]).
 -import_record(rabbitmq_stream_s3, [manifest_ref]).
--import_record(rabbitmq_stream_s3_manifest, [manifest]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
 
 %% What a root records about the kept roots when old roots are kept for a grace
 %% period (time travel).
@@ -58,10 +56,11 @@ fragment or group in the root. An empty manifest has none, and its
 or after it.
 """.
 -spec first_entry(#manifest{}) -> rabbitmq_stream_s3:offset().
-first_entry(#manifest{entries = ?ENTRY(Offset, _FirstTs, _LastTs, _Kind, _Size, _Uid, _Rest)}) ->
-    Offset;
-first_entry(#manifest{first_offset = FirstOffset}) ->
-    FirstOffset.
+first_entry(#manifest{first_offset = FirstOffset, entries = Entries}) ->
+    case rabbitmq_stream_s3_manifest:first_entry(Entries) of
+        #entry{offset = Offset} -> Offset;
+        undefined -> FirstOffset
+    end.
 
 -doc """
 The history a root records when it is committed as `Self`, given the history
@@ -162,7 +161,12 @@ first_entry_test() ->
     ?assertEqual(
         650,
         first_entry(#manifest{
-            first_offset = 700, entries = ?ENTRY(650, 0, 0, ?MANIFEST_KIND_GROUP, 0, 1)
+            first_offset = 700,
+            entries = rabbitmq_stream_s3_manifest:entries([
+                #entry{
+                    offset = 650, first_timestamp = 0, last_timestamp = 0, kind = group, uid = 1
+                }
+            ])
         })
     ).
 

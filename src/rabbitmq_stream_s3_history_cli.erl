@@ -15,9 +15,9 @@ parent that the roots at the next revision name.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
--import_record(rabbitmq_stream_s3, [manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
 -import_record(rabbitmq_stream_s3_history, [manifest_history]).
--import_record(rabbitmq_stream_s3_manifest, [root_meta, manifest]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, root_meta, manifest]).
 
 -export([
     history/3,
@@ -310,7 +310,7 @@ info(StreamId, Ref, #manifest{} = M, #root_meta{} = Meta, Committed) ->
         first_offset => M#manifest.first_offset,
         next_offset => M#manifest.next_offset,
         total_size => M#manifest.total_size,
-        entries => byte_size(M#manifest.entries) div ?ENTRY_B,
+        entries => rabbitmq_stream_s3_manifest:num_entries(M#manifest.entries),
         history_first => history_first(M#manifest.history)
     }.
 
@@ -346,23 +346,25 @@ entries(StreamId, Entries) ->
     [
         #{
             offset => Offset,
-            kind => kind(Kind),
+            kind => Kind,
             uid => rabbitmq_stream_s3:format_uid(Uid),
             size => Size,
             first_timestamp => FirstTs,
             last_timestamp => LastTs,
-            key => entry_key(StreamId, Offset, Kind, Uid)
+            key => entry_key(StreamId, Entry)
         }
-     || <<Offset:64/unsigned, FirstTs:64/signed, LastTs:64/signed, Kind:8/unsigned,
-            Size:40/unsigned, Uid:32/unsigned>> <= Entries
+     || #entry{
+            offset = Offset,
+            first_timestamp = FirstTs,
+            last_timestamp = LastTs,
+            kind = Kind,
+            size = Size,
+            uid = Uid
+        } = Entry <- rabbitmq_stream_s3_manifest:entry_list(Entries)
     ].
 
-entry_key(StreamId, Offset, ?MANIFEST_KIND_FRAGMENT, Uid) ->
-    rabbitmq_stream_s3:fragment_key(StreamId, Offset, Uid);
-entry_key(StreamId, Offset, Kind, Uid) ->
-    rabbitmq_stream_s3:group_key(StreamId, #group_ref{offset = Offset, kind = Kind, uid = Uid}).
-
-kind(?MANIFEST_KIND_FRAGMENT) -> fragment;
-kind(?MANIFEST_KIND_GROUP) -> group;
-kind(?MANIFEST_KIND_KILO_GROUP) -> kilo_group;
-kind(?MANIFEST_KIND_MEGA_GROUP) -> mega_group.
+entry_key(StreamId, Entry) ->
+    case rabbitmq_stream_s3_manifest:entry_ref(Entry) of
+        #fragment_ref{} = Ref -> rabbitmq_stream_s3:fragment_key(StreamId, Ref);
+        #group_ref{} = Ref -> rabbitmq_stream_s3:group_key(StreamId, Ref)
+    end.

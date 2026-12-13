@@ -11,7 +11,7 @@
 
 -import_record(rabbitmq_stream_s3, [manifest_ref]).
 -import_record(rabbitmq_stream_s3_history, [manifest_history]).
--import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest, edit]).
 
 all() ->
     [
@@ -496,7 +496,7 @@ fatal_failure_retry_then_complete_no_gap(_Config) ->
     ?assertEqual(300, manifest_next_offset(S7)),
     %% Three contiguous fragment entries, no hole.
     Manifest = rabbitmq_stream_s3_replica_reader_core:manifest(S7),
-    ?assertEqual(3 * ?ENTRY_B, byte_size(Manifest#manifest.entries)),
+    ?assertEqual(3, rabbitmq_stream_s3_manifest:num_entries(Manifest#manifest.entries)),
     Offsets = entry_offsets(Manifest#manifest.entries),
     ?assertEqual([0, 100, 200], Offsets).
 
@@ -818,7 +818,7 @@ rebalance_detected_at_threshold(_Config) ->
         Ref, 1000 + Threshold - 1, S2
     ),
     UploadGroups = [E || {upload_group, _, _, _, _, _} = E <- Effects],
-    ?assertMatch([{upload_group, <<"stream">>, ?MANIFEST_KIND_GROUP, _, 0, _}], UploadGroups).
+    ?assertMatch([{upload_group, <<"stream">>, group, _, 0, _}], UploadGroups).
 
 rebalance_not_detected_below_threshold(_Config) ->
     Threshold = 4,
@@ -880,13 +880,13 @@ group_upload_complete_applies_edit(_Config) ->
     {S2, _Effects} = rabbitmq_stream_s3_replica_reader_core:group_upload_complete(GroupUid, S1),
     %% The manifest should now have 1 group entry instead of Threshold fragment entries.
     Manifest = rabbitmq_stream_s3_replica_reader_core:manifest(S2),
-    NumEntries = byte_size(Manifest#manifest.entries) div ?ENTRY_B,
+    NumEntries = rabbitmq_stream_s3_manifest:num_entries(Manifest#manifest.entries),
     ?assertEqual(1, NumEntries),
     %% The entry should be a group entry.
-    <<_:64, _:64/signed, _:64/signed, Kind:8, _:40, Uid:32, _/binary>> =
-        Manifest#manifest.entries,
-    ?assertEqual(?MANIFEST_KIND_GROUP, Kind),
-    ?assertEqual(GroupUid, Uid).
+    ?assertMatch(
+        #entry{kind = group, uid = GroupUid},
+        rabbitmq_stream_s3_manifest:first_entry(Manifest#manifest.entries)
+    ).
 
 group_upload_complete_triggers_persist(_Config) ->
     Threshold = 4,
@@ -929,13 +929,13 @@ rebalance_edits_in_broadcast(_Config) ->
     lists:foreach(
         fun(E) ->
             ?assertEqual(0, E#edit.len),
-            ?assertEqual(?ENTRY_B, byte_size(E#edit.entries))
+            ?assertEqual(1, rabbitmq_stream_s3_manifest:num_entries(E#edit.entries))
         end,
         AppendEdits
     ),
     %% Rebalance edit: len > 0, entries = one group entry.
     ?assert(RebalanceEdit#edit.len > 0),
-    ?assertEqual(?ENTRY_B, byte_size(RebalanceEdit#edit.entries)),
+    ?assertEqual(1, rabbitmq_stream_s3_manifest:num_entries(RebalanceEdit#edit.entries)),
     %% The invariant: applying edits to From must produce To.
     assert_edits_reproduce_manifest(From, To, Edits).
 
@@ -961,7 +961,7 @@ interleaved_appends_during_rebalance(_Config) ->
     {S4, _} = rabbitmq_stream_s3_replica_reader_core:group_upload_complete(9999, S3),
     %% Manifest should have: 1 group entry + 2 fragment entries.
     M = rabbitmq_stream_s3_replica_reader_core:manifest(S4),
-    ?assertEqual(3 * ?ENTRY_B, byte_size(M#manifest.entries)),
+    ?assertEqual(3, rabbitmq_stream_s3_manifest:num_entries(M#manifest.entries)),
     %% Force persist via tick.
     Now = erlang:system_time(millisecond) + 10000,
     {S5, PersistEffects} = rabbitmq_stream_s3_replica_reader_core:tick(Now, S4),
@@ -979,18 +979,16 @@ recursive_rebalance_groups_to_kilo_group(_Config) ->
     %% the group count to Threshold, triggering a kilo-group.
     Threshold = 4,
     %% Build a manifest with Threshold-1 group entries already present.
-    GroupEntries = lists:foldl(
-        fun(I, Acc) ->
-            Offset = I * 10000,
-            FTs = I * 1000,
-            LTs = (I + 1) * 1000,
-            Uid = 5000 + I,
-            E = ?ENTRY(Offset, FTs, LTs, ?MANIFEST_KIND_GROUP, 0, Uid),
-            <<Acc/binary, E/binary>>
-        end,
-        <<>>,
-        lists:seq(0, Threshold - 2)
-    ),
+    GroupEntries = rabbitmq_stream_s3_manifest:entries([
+        #entry{
+            offset = I * 10000,
+            first_timestamp = I * 1000,
+            last_timestamp = (I + 1) * 1000,
+            kind = group,
+            uid = 5000 + I
+        }
+     || I <- lists:seq(0, Threshold - 2)
+    ]),
     %% The manifest starts after the groups, so next_offset is past them.
     BaseOffset = (Threshold - 1) * 10000,
     Manifest = #manifest{
@@ -1016,14 +1014,15 @@ recursive_rebalance_groups_to_kilo_group(_Config) ->
     %% Complete the first group upload (fragments→group).
     {S2, Effects1} = rabbitmq_stream_s3_replica_reader_core:group_upload_complete(8888, S1),
     %% After this, we should have Threshold group entries, triggering kilo-group.
-    KiloEffects = [E || {upload_group, _, ?MANIFEST_KIND_KILO_GROUP, _, _, _} = E <- Effects1],
+    KiloEffects = [E || {upload_group, _, kilo_group, _, _, _} = E <- Effects1],
     ?assertMatch([_], KiloEffects),
     %% Complete the kilo-group upload.
     {S3, _Effects2} = rabbitmq_stream_s3_replica_reader_core:group_upload_complete(7777, S2),
     %% Manifest should now have 1 kilo-group entry.
     M = rabbitmq_stream_s3_replica_reader_core:manifest(S3),
-    <<_:64, _:64/signed, _:64/signed, Kind:8, _:40, _:32, _/binary>> = M#manifest.entries,
-    ?assertEqual(?MANIFEST_KIND_KILO_GROUP, Kind).
+    ?assertMatch(
+        #entry{kind = kilo_group}, rabbitmq_stream_s3_manifest:first_entry(M#manifest.entries)
+    ).
 
 rebalance_tick_defers_while_in_flight(_Config) ->
     Threshold = 4,
@@ -1134,33 +1133,29 @@ recursive_rebalance_three_levels_deep(_Config) ->
     %% 3. kilo-groups → mega-group
     Threshold = 4,
     %% Build Threshold-1 kilo-group entries.
-    KiloEntries = lists:foldl(
-        fun(I, Acc) ->
-            Offset = I * 1_000_000,
-            FTs = I * 100_000,
-            LTs = (I + 1) * 100_000,
-            Uid = 7000 + I,
-            E = ?ENTRY(Offset, FTs, LTs, ?MANIFEST_KIND_KILO_GROUP, 0, Uid),
-            <<Acc/binary, E/binary>>
-        end,
-        <<>>,
-        lists:seq(0, Threshold - 2)
-    ),
+    KiloEntries = [
+        #entry{
+            offset = I * 1_000_000,
+            first_timestamp = I * 100_000,
+            last_timestamp = (I + 1) * 100_000,
+            kind = kilo_group,
+            uid = 7000 + I
+        }
+     || I <- lists:seq(0, Threshold - 2)
+    ],
     %% Then Threshold-1 group entries after the kilo-groups.
     KiloEnd = (Threshold - 1) * 1_000_000,
-    GroupEntries = lists:foldl(
-        fun(I, Acc) ->
-            Offset = KiloEnd + I * 10_000,
-            FTs = (Threshold - 1) * 100_000 + I * 1000,
-            LTs = (Threshold - 1) * 100_000 + (I + 1) * 1000,
-            Uid = 8000 + I,
-            E = ?ENTRY(Offset, FTs, LTs, ?MANIFEST_KIND_GROUP, 0, Uid),
-            <<Acc/binary, E/binary>>
-        end,
-        <<>>,
-        lists:seq(0, Threshold - 2)
-    ),
-    AllEntries = <<KiloEntries/binary, GroupEntries/binary>>,
+    GroupEntries = [
+        #entry{
+            offset = KiloEnd + I * 10_000,
+            first_timestamp = (Threshold - 1) * 100_000 + I * 1000,
+            last_timestamp = (Threshold - 1) * 100_000 + (I + 1) * 1000,
+            kind = group,
+            uid = 8000 + I
+        }
+     || I <- lists:seq(0, Threshold - 2)
+    ],
+    AllEntries = rabbitmq_stream_s3_manifest:entries(KiloEntries ++ GroupEntries),
     BaseOffset = KiloEnd + (Threshold - 1) * 10_000,
     Manifest = #manifest{
         first_offset = 0,
@@ -1184,18 +1179,19 @@ recursive_rebalance_three_levels_deep(_Config) ->
     ),
     %% Complete group upload (fragments→group). Now Threshold groups exist → kilo-group.
     {S2, E1} = rabbitmq_stream_s3_replica_reader_core:group_upload_complete(8888, S1),
-    ?assertMatch([_], [E || {upload_group, _, ?MANIFEST_KIND_KILO_GROUP, _, _, _} = E <- E1]),
+    ?assertMatch([_], [E || {upload_group, _, kilo_group, _, _, _} = E <- E1]),
     %% Complete kilo-group upload. Now Threshold kilo-groups exist → mega-group.
     {S3, E2} = rabbitmq_stream_s3_replica_reader_core:group_upload_complete(7777, S2),
-    ?assertMatch([_], [E || {upload_group, _, ?MANIFEST_KIND_MEGA_GROUP, _, _, _} = E <- E2]),
+    ?assertMatch([_], [E || {upload_group, _, mega_group, _, _, _} = E <- E2]),
     %% Complete mega-group upload. No further rebalancing needed.
     {S4, E3} = rabbitmq_stream_s3_replica_reader_core:group_upload_complete(6666, S3),
     ?assertEqual([], [E || {upload_group, _, _, _, _, _} = E <- E3]),
     %% Final manifest should have 1 mega-group entry.
     M = rabbitmq_stream_s3_replica_reader_core:manifest(S4),
-    ?assertEqual(?ENTRY_B, byte_size(M#manifest.entries)),
-    <<_:64, _:64/signed, _:64/signed, Kind:8, _:40, _:32>> = M#manifest.entries,
-    ?assertEqual(?MANIFEST_KIND_MEGA_GROUP, Kind).
+    ?assertEqual(1, rabbitmq_stream_s3_manifest:num_entries(M#manifest.entries)),
+    ?assertMatch(
+        [#entry{kind = mega_group}], rabbitmq_stream_s3_manifest:entry_list(M#manifest.entries)
+    ).
 
 %% ------------------------------------------------------------------
 %% Retention tests
@@ -1214,15 +1210,14 @@ retention_complete_applies_edit(_Config) ->
         first_last_timestamp = 199 * 1000,
         next_offset = undefined,
         size = -64_000_000,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     {S4, _Effects} = rabbitmq_stream_s3_replica_reader_core:retention_complete(RetEdit, S3),
     Manifest = rabbitmq_stream_s3_replica_reader_core:manifest(S4),
     ?assertEqual(100, Manifest#manifest.first_offset),
     ?assertEqual(300, Manifest#manifest.next_offset),
-    ?assertEqual(2 * ?ENTRY_B, byte_size(Manifest#manifest.entries)).
+    ?assertEqual(2, rabbitmq_stream_s3_manifest:num_entries(Manifest#manifest.entries)).
 
 retention_complete_triggers_persist(_Config) ->
     %% retention_complete increments since_persist. With threshold=1 it
@@ -1240,9 +1235,8 @@ retention_complete_triggers_persist(_Config) ->
         first_last_timestamp = 199 * 1000,
         next_offset = undefined,
         size = -64_000_000,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     {S5, _} = rabbitmq_stream_s3_replica_reader_core:retention_complete(RetEdit, S4),
     %% Tick with enough time elapsed should trigger persist.
@@ -1283,9 +1277,8 @@ retention_edit_broadcast_on_persist_complete(_Config) ->
         first_last_timestamp = 199 * 1000,
         next_offset = undefined,
         size = -64_000_000,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     {S5, RetEffects} = rabbitmq_stream_s3_replica_reader_core:retention_complete(RetEdit, S4),
     %% retention_complete must NOT emit broadcast or update_range.
@@ -1388,7 +1381,7 @@ multiple_persist_conflicts_reinitialize(_Config) ->
         first_last_timestamp = 99000,
         next_offset = 100,
         total_size = 64_000_000,
-        entries = ?ENTRY(0, 0, 99000, ?MANIFEST_KIND_FRAGMENT, 64_000_000, 1001)
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 0, 99000, fragment, 64_000_000, 1001)
     },
     {S3, _} = init_core_with_manifest(Manifest1, Opts),
     %% Cycle 2: cut, complete, persist fires, conflict.
@@ -1402,10 +1395,10 @@ multiple_persist_conflicts_reinitialize(_Config) ->
         first_last_timestamp = 199000,
         next_offset = 200,
         total_size = 128_000_000,
-        entries = <<
-            (Manifest1#manifest.entries)/binary,
-            (?ENTRY(100, 100000, 199000, ?MANIFEST_KIND_FRAGMENT, 64_000_000, 1002))/binary
-        >>
+        entries = rabbitmq_stream_s3_manifest:entries(
+            rabbitmq_stream_s3_manifest:entry_list(Manifest1#manifest.entries) ++
+                [frag(100, 100000, 199000, 64_000_000, 1002)]
+        )
     },
     {S6, _} = init_core_with_manifest(Manifest2, Opts),
     %% Cycle 3: same pattern.
@@ -1419,10 +1412,10 @@ multiple_persist_conflicts_reinitialize(_Config) ->
         first_last_timestamp = 299000,
         next_offset = 300,
         total_size = 192_000_000,
-        entries = <<
-            (Manifest2#manifest.entries)/binary,
-            (?ENTRY(200, 200000, 299000, ?MANIFEST_KIND_FRAGMENT, 64_000_000, 1003))/binary
-        >>
+        entries = rabbitmq_stream_s3_manifest:entries(
+            rabbitmq_stream_s3_manifest:entry_list(Manifest2#manifest.entries) ++
+                [frag(200, 200000, 299000, 64_000_000, 1003)]
+        )
     },
     {S9, _} = init_core_with_manifest(Manifest3, Opts),
     %% After 3 conflicts, the core operates normally.
@@ -1510,11 +1503,15 @@ retention_and_rebalance_same_persist_cycle(_Config) ->
     %% Apply more fragments so there's something after the group.
     S3 = cut_and_complete(S2, Threshold * 100, (Threshold + 1) * 100, 2001),
     S4 = cut_and_complete(S3, (Threshold + 1) * 100, (Threshold + 2) * 100, 2002),
-    %% Now apply retention that removes the group entry (pos=0, len=ENTRY_B).
+    %% Now apply retention that removes the group entry (pos=0, len=1).
     Manifest = rabbitmq_stream_s3_replica_reader_core:manifest(S4),
-    <<_:64, _:64/signed, _:64/signed, _:8, _:40, _:32, Rest/binary>> =
-        Manifest#manifest.entries,
-    <<NewFirstOff:64, NewFirstTs:64/signed, NewFirstLTs:64/signed, _/binary>> = Rest,
+    [
+        _Group,
+        #entry{
+            offset = NewFirstOff, first_timestamp = NewFirstTs, last_timestamp = NewFirstLTs
+        }
+        | _
+    ] = rabbitmq_stream_s3_manifest:entry_list(Manifest#manifest.entries),
     RetEdit = #edit{
         first_offset = NewFirstOff,
         first_timestamp = NewFirstTs,
@@ -1526,9 +1523,8 @@ retention_and_rebalance_same_persist_cycle(_Config) ->
         %% evaluate_remote_retention computes this delta by descending the group;
         %% mirror it so the resulting manifest is well-formed.
         size = -(Threshold * 64_000_000),
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     {S5, _} = rabbitmq_stream_s3_replica_reader_core:retention_complete(RetEdit, S4),
     %% Force persist via tick.
@@ -1629,13 +1625,12 @@ retention_complete_rechecks_deferred_rebalance(_Config) ->
         first_last_timestamp = 199 * 1000,
         next_offset = undefined,
         size = -64_000_000,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     {S3, Effects} = rabbitmq_stream_s3_replica_reader_core:retention_complete(RetEdit, S2),
     ?assertMatch(
-        [{upload_group, <<"stream">>, ?MANIFEST_KIND_GROUP, _, 0, _}],
+        [{upload_group, <<"stream">>, group, _, 0, _}],
         [E || {upload_group, _, _, _, _, _} = E <- Effects]
     ),
     #{rebalance_in_flight := true} =
@@ -1660,7 +1655,7 @@ retention_failed_rechecks_deferred_rebalance(_Config) ->
         rabbitmq_stream_s3_replica_reader_core:format_state(S2),
     {S3, Effects} = rabbitmq_stream_s3_replica_reader_core:retention_failed(timeout, S2),
     ?assertMatch(
-        [{upload_group, <<"stream">>, ?MANIFEST_KIND_GROUP, _, 0, _}],
+        [{upload_group, <<"stream">>, group, _, 0, _}],
         [E || {upload_group, _, _, _, _, _} = E <- Effects]
     ),
     #{rebalance_in_flight := true} =
@@ -1678,13 +1673,12 @@ retention_deletes_all_entries(_Config) ->
         first_last_timestamp = -1,
         next_offset = undefined,
         size = -128_000_000,
-        entries = <<>>,
         pos = 0,
-        len = 2 * ?ENTRY_B
+        len = 2
     },
     {S3, _Effects} = rabbitmq_stream_s3_replica_reader_core:retention_complete(RetEdit, S2),
     Manifest = rabbitmq_stream_s3_replica_reader_core:manifest(S3),
-    ?assertEqual(<<>>, Manifest#manifest.entries),
+    ?assert(rabbitmq_stream_s3_manifest:is_empty(Manifest)),
     ?assertEqual(200, Manifest#manifest.first_offset),
     ?assertEqual(200, Manifest#manifest.next_offset).
 
@@ -1699,18 +1693,17 @@ new_fragment_after_empty_manifest(_Config) ->
         first_last_timestamp = -1,
         next_offset = undefined,
         size = -64_000_000,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     {S2, _} = rabbitmq_stream_s3_replica_reader_core:retention_complete(RetEdit, S1),
     %% Manifest is empty.
     M1 = rabbitmq_stream_s3_replica_reader_core:manifest(S2),
-    ?assertEqual(<<>>, M1#manifest.entries),
+    ?assert(rabbitmq_stream_s3_manifest:is_empty(M1)),
     %% New fragment appends successfully and sets first_offset.
     S3 = cut_and_complete(S2, 200, 300, 1002),
     M2 = rabbitmq_stream_s3_replica_reader_core:manifest(S3),
-    ?assertEqual(?ENTRY_B, byte_size(M2#manifest.entries)),
+    ?assertEqual(1, rabbitmq_stream_s3_manifest:num_entries(M2#manifest.entries)),
     ?assertEqual(200, M2#manifest.first_offset),
     ?assertEqual(300, M2#manifest.next_offset).
 
@@ -1797,7 +1790,7 @@ anchor_pending_for_empty_manifest(_Config) ->
 %% done: the anchor already exists, so the first fragment submits immediately with
 %% no write_anchor and no hold. This keeps the restart path off the Khepri round-trip.
 anchor_done_for_non_empty_manifest(_Config) ->
-    Entry = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, 1000, 1),
+    Entry = rabbitmq_stream_s3_test_helpers:one_entry(0, 0, 0, fragment, 1000, 1),
     NonEmpty = #manifest{entries = Entry, first_offset = 0, next_offset = 1},
     {S0, _} = rabbitmq_stream_s3_replica_reader_core:init(NonEmpty, base_opts()),
     {_S1, Ref, Effects} = rabbitmq_stream_s3_replica_reader_core:fragment_cut(meta(1, 100), S0),
@@ -1872,16 +1865,19 @@ cut_and_complete_effects(State0, FirstOffset, NextOffset, Uid) ->
     ),
     rabbitmq_stream_s3_replica_reader_core:transfer_complete(Ref, Uid, S1).
 
+frag(Offset, FirstTs, LastTs, Size, Uid) ->
+    #entry{
+        offset = Offset, first_timestamp = FirstTs, last_timestamp = LastTs, size = Size, uid = Uid
+    }.
+
 manifest_next_offset(State) ->
     Manifest = rabbitmq_stream_s3_replica_reader_core:manifest(State),
     Manifest#manifest.next_offset.
 
 %% Extract the leading offset of every entry in a manifest entries binary,
 %% in order. Used to assert that fragments form a contiguous chain.
-entry_offsets(<<>>) ->
-    [];
-entry_offsets(<<Offset:64/unsigned, _:64, _:64, _:8, _:40, _:32, Rest/binary>>) ->
-    [Offset | entry_offsets(Rest)].
+entry_offsets(Entries) ->
+    [Offset || #entry{offset = Offset} <- rabbitmq_stream_s3_manifest:entry_list(Entries)].
 
 %% Core invariant: applying broadcast edits to From must produce To.
 %% This is the correctness guarantee for manifest replication. If this

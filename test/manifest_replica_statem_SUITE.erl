@@ -37,7 +37,7 @@ rabbitmq_stream_s3_manifest_replica.erl) exists to guarantee:
 -include_lib("proper/include/proper.hrl").
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
--import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest, edit]).
 
 -define(REPLICA, rabbitmq_stream_s3_manifest_replica).
 
@@ -369,7 +369,15 @@ build_append_edit(MaybeManifest, Seq) ->
     Ts = Seq * 1000,
     LastTs = Ts + 100,
     Size = 1000 + Seq,
-    Entry = ?ENTRY(NextOffset, Ts, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Seq),
+    Entry = rabbitmq_stream_s3_manifest:entries([
+        #entry{
+            offset = NextOffset,
+            first_timestamp = Ts,
+            last_timestamp = LastTs,
+            size = Size,
+            uid = Seq
+        }
+    ]),
     %% The first append into an empty manifest (next_offset =:= 0) also
     %% establishes the floor fields; a later append preserves them.
     {FirstOffset, FirstTs, FirstLastTs} =
@@ -390,7 +398,7 @@ build_append_edit(MaybeManifest, Seq) ->
         next_offset = NextOffset + 1,
         size = Size,
         entries = Entry,
-        pos = byte_size(Entries),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Entries),
         len = 0
     }.
 

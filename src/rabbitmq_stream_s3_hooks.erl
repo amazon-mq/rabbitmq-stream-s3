@@ -16,7 +16,7 @@ retention is updated.
 -include("include/logging.hrl").
 -include_lib("kernel/include/logger.hrl").
 
--import_record(rabbitmq_stream_s3_manifest, [manifest]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
 
 -export([
     on_init/3,
@@ -173,21 +173,23 @@ non-empty.
 -spec on_retention_evaluated(counters:counters_ref(), map()) -> ok.
 on_retention_evaluated(Cnt, #{name := Name}) ->
     StreamId = rabbitmq_stream_s3:ensure_stream_id(Name),
-    %% An empty manifest (entries = <<>>) carries a sentinel first_timestamp
+    %% An empty manifest carries a sentinel first_timestamp
     %% of -1, which must never reach the counter. get_range/1 returns `empty`
     %% in that case, so the override only runs when the remote tier actually
     %% holds data and its first_timestamp is a real timestamp.
     rabbitmq_stream_s3_manifest_replica:with_manifest(StreamId, #{
-        resolved => fun
-            (#manifest{entries = <<>>}) ->
-                ok;
-            (#manifest{first_offset = RemoteFirst, first_timestamp = RemoteFirstTs}) ->
-                LocalFirst = counters:get(Cnt, ?C_OSIRIS_LOG_FIRST_OFFSET),
-                counters:put(Cnt, ?C_OSIRIS_LOG_FIRST_OFFSET, min(LocalFirst, RemoteFirst)),
-                LocalFirstTs = counters:get(Cnt, ?C_OSIRIS_LOG_FIRST_TIMESTAMP),
-                counters:put(
-                    Cnt, ?C_OSIRIS_LOG_FIRST_TIMESTAMP, min(LocalFirstTs, RemoteFirstTs)
-                )
+        resolved => fun(#manifest{first_offset = RemoteFirst, first_timestamp = RemoteFirstTs} = M) ->
+            case rabbitmq_stream_s3_manifest:is_empty(M) of
+                true ->
+                    ok;
+                false ->
+                    LocalFirst = counters:get(Cnt, ?C_OSIRIS_LOG_FIRST_OFFSET),
+                    counters:put(Cnt, ?C_OSIRIS_LOG_FIRST_OFFSET, min(LocalFirst, RemoteFirst)),
+                    LocalFirstTs = counters:get(Cnt, ?C_OSIRIS_LOG_FIRST_TIMESTAMP),
+                    counters:put(
+                        Cnt, ?C_OSIRIS_LOG_FIRST_TIMESTAMP, min(LocalFirstTs, RemoteFirstTs)
+                    )
+            end
         end,
         %% Not yet resolved (explicitly pending, or no row at all): nothing
         %% known to override the counters with.
@@ -509,10 +511,11 @@ local_retention_fun(StreamId, EpochFun) when is_function(EpochFun, 0) ->
 local_retention_fun(StreamId, Epoch) ->
     fun(IdxFiles) ->
         case rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId) of
-            {#manifest{entries = Entries, next_offset = NextOffset}, Epoch} when
-                Entries =/= <<>>, is_integer(Epoch)
-            ->
-                eval_local_retention(IdxFiles, NextOffset);
+            {#manifest{next_offset = NextOffset} = Manifest, Epoch} when is_integer(Epoch) ->
+                case rabbitmq_stream_s3_manifest:is_empty(Manifest) of
+                    false -> eval_local_retention(IdxFiles, NextOffset);
+                    true -> {[], IdxFiles}
+                end;
             _ ->
                 {[], IdxFiles}
         end
@@ -591,7 +594,11 @@ local_retention_gate_test_() ->
             Manifest = #manifest{
                 first_offset = 0,
                 next_offset = 150,
-                entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, 1, 1),
+                entries = rabbitmq_stream_s3_manifest:entries([
+                    #entry{
+                        offset = 0, first_timestamp = 0, last_timestamp = 0, size = 1, uid = 1
+                    }
+                ]),
                 epochs = [{2, 149}]
             },
             Eval = fun(Epoch) -> (local_retention_fun(Stream, Epoch))(Idxs) end,

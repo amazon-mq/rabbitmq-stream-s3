@@ -14,7 +14,7 @@ without any S3 interaction, timers, or processes.
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
 -import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
--import_record(rabbitmq_stream_s3_manifest, [manifest]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
 
 -compile([export_all, nowarn_export_all]).
 
@@ -176,7 +176,7 @@ mock_iterator(Entries) ->
     end.
 
 build_manifest([]) ->
-    #manifest{entries = <<>>};
+    #manifest{};
 build_manifest(Entries) ->
     #manifest{
         first_offset = element(1, hd(Entries)),
@@ -185,27 +185,32 @@ build_manifest(Entries) ->
     }.
 
 entries_bin(Entries) ->
-    lists:foldl(
-        fun({Offset, Size, Uid}, Acc) ->
-            E = ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_FRAGMENT, Size, Uid),
-            <<Acc/binary, E/binary>>
-        end,
-        <<>>,
-        Entries
-    ).
+    rabbitmq_stream_s3_manifest:entries(fragment_entries(Entries)).
+
+fragment_entries(Entries) ->
+    [
+        #entry{offset = Offset, first_timestamp = 0, last_timestamp = 0, size = Size, uid = Uid}
+     || {Offset, Size, Uid} <- Entries
+    ].
+
+group_entries(Groups) ->
+    [
+        #entry{offset = Offset, first_timestamp = 0, last_timestamp = 0, kind = group, uid = Uid}
+     || {Offset, _, Uid} <- Groups
+    ].
 
 %% Build an iterator whose manifest is the given fragment entries followed by a
 %% group entry, and whose group fetch fails transiently. After init advances
 %% past the first fragment the iterator points at the group, so the next call to
 %% `next/1` descends into it and returns `{error, {group_fetch_failed, _}}`.
 mock_iterator_failing_group(FragEntries, {GroupOffset, _, GroupUid}) ->
-    FragBin = entries_bin(FragEntries),
-    GroupEntry = ?ENTRY(GroupOffset, 0, 0, ?MANIFEST_KIND_GROUP, 0, GroupUid),
     FirstOffset = element(1, hd(FragEntries)),
     Manifest = #manifest{
         first_offset = FirstOffset,
         next_offset = GroupOffset + 100,
-        entries = <<FragBin/binary, GroupEntry/binary>>
+        entries = rabbitmq_stream_s3_manifest:entries(
+            fragment_entries(FragEntries) ++ group_entries([{GroupOffset, 0, GroupUid}])
+        )
     },
     %% A transient S3 error (not `not_found`, which would mean the group was
     %% deleted by retention and is skipped).
@@ -223,12 +228,13 @@ mock_iterator_counting_failing_group(FragEntries, GroupRef, Counter) ->
 %% `Reason` is what the group fetch fails with, which is what decides the clock
 %% the core retries it on.
 mock_iterator_counting_failing_group(FragEntries, {GroupOffset, _, GroupUid}, Counter, Reason) ->
-    GroupEntry = ?ENTRY(GroupOffset, 0, 0, ?MANIFEST_KIND_GROUP, 0, GroupUid),
     FirstOffset = element(1, hd(FragEntries)),
     Manifest = #manifest{
         first_offset = FirstOffset,
         next_offset = GroupOffset + 100,
-        entries = <<(entries_bin(FragEntries))/binary, GroupEntry/binary>>
+        entries = rabbitmq_stream_s3_manifest:entries(
+            fragment_entries(FragEntries) ++ group_entries([{GroupOffset, 0, GroupUid}])
+        )
     },
     GetGroupFun = fun(_) ->
         counters:add(Counter, 1, 1),
@@ -246,19 +252,13 @@ mock_iterator_counting_failing_group(FragEntries, {GroupOffset, _, GroupUid}, Co
 %% of looking one fragment ahead - a synchronous S3 GET in production - visible
 %% to a test.
 mock_iterator_counting_groups(FragEntries, Children, Counter) ->
-    GroupsBin = lists:foldl(
-        fun({Offset, _, Uid}, Acc) ->
-            E = ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_GROUP, 0, Uid),
-            <<Acc/binary, E/binary>>
-        end,
-        <<>>,
-        Children
-    ),
     FirstOffset = element(1, hd(FragEntries)),
     Manifest = #manifest{
         first_offset = FirstOffset,
         next_offset = element(1, lists:last(Children)) + 100,
-        entries = <<(entries_bin(FragEntries))/binary, GroupsBin/binary>>
+        entries = rabbitmq_stream_s3_manifest:entries(
+            fragment_entries(FragEntries) ++ group_entries(Children)
+        )
     },
     GetGroupFun = fun(#group_ref{offset = Offset}) ->
         counters:add(Counter, 1, 1),

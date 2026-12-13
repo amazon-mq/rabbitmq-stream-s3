@@ -33,7 +33,7 @@ counterexample.
 
 -import_record(rabbitmq_stream_s3, [fragment_ref]).
 -import_record(rabbitmq_stream_s3_log_reader, [remote_location]).
--import_record(rabbitmq_stream_s3_manifest, [manifest]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
 
 -define(M, rabbitmq_stream_s3_log_reader).
 
@@ -260,7 +260,15 @@ prop_empty_local_log_routes_remote() ->
             Below = max(0, First - BelowDelta),
             Tail = Next + TailDelta,
             StreamId = <<"routing-empty-local-log">>,
-            Entries = ?ENTRY(First, 1000, 2000, ?MANIFEST_KIND_FRAGMENT, 200, 42),
+            Entries = rabbitmq_stream_s3_manifest:entries([
+                #entry{
+                    offset = First,
+                    first_timestamp = 1000,
+                    last_timestamp = 2000,
+                    size = 200,
+                    uid = 42
+                }
+            ]),
             Manifest = #manifest{first_offset = First, next_offset = Next, entries = Entries},
             ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Manifest),
             %% Fresh shared atomics: first_chunk_id defaults to -1 (empty local).

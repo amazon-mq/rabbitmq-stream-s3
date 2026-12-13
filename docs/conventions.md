@@ -61,7 +61,7 @@ Examples: `rabbitmq_stream_s3_replica_reader_core` (core) and `rabbitmq_stream_s
 A record shared between modules is a native record defined in the module that owns the type, next to the functions for working with it, not in `include/rabbitmq_stream_s3.hrl`. The owner exports it with `-export_record`, and other modules use it with `-import_record`:
 
 - `rabbitmq_stream_s3`: `#fragment_ref{}`, `#group_ref{}`, `#manifest_ref{}`
-- `rabbitmq_stream_s3_manifest`: `#manifest{}`, `#edit{}`, `#root_meta{}`
+- `rabbitmq_stream_s3_manifest`: `#manifest{}`, `#edit{}`, `#root_meta{}`, `#entry{}`
 - `rabbitmq_stream_s3_history`: `#manifest_history{}`
 - `rabbitmq_stream_s3_log_reader`: `#remote_location{}`
 
@@ -78,7 +78,9 @@ Because the record values carry their field names, a node can match and update a
 
 The manifest stores entries as a flat binary (34 bytes per entry) rather than a list of records. `rabbitmq_stream_s3_array` provides operations over these binary arrays: `at/3`, `slice/3`, `partition_point/3`, `last/2`.
 
-Use binary arrays for any fixed-size record collection that needs binary search or sequential access. Do not convert to lists of records for processing.
+Use binary arrays for any fixed-size record collection that needs binary search or sequential access.
+
+`rabbitmq_stream_s3_manifest:entries()` is opaque, and only `rabbitmq_stream_s3_manifest` knows its layout. Other modules read and build entries with its functions, which return `#entry{}` records, and Dialyzer reports a module that matches the binary. The search, retention and rebalancing functions work on the binary. `entry_list/1` converts the whole array to a list, which suits rare work such as truncation, bulk deletion, the CLI and tests, but not a read or append path.
 
 ## Never grow a binary that reads are served from
 
