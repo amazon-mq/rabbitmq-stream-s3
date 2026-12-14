@@ -49,6 +49,8 @@ stays four blocks: flattening them here would undo what the block queue is for.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref]).
+
 %% One range of one fragment object that the reader still needs.
 %%
 %% `flushed` is the next byte not yet appended to a buffer; `pos` is the next
@@ -73,11 +75,11 @@ stays four blocks: flattening them here would undo what the block queue is for.
     id :: request_id(),
     fragment :: fragment_offset(),
     key :: rabbitmq_stream_s3:key(),
-    range_start :: byte_offset(),
+    range_start :: rabbitmq_stream_s3:byte_offset(),
     %% Inclusive, matching the HTTP range header this becomes.
-    range_end :: byte_offset(),
-    flushed :: byte_offset(),
-    pos :: byte_offset(),
+    range_end :: rabbitmq_stream_s3:byte_offset(),
+    flushed :: rabbitmq_stream_s3:byte_offset(),
+    pos :: rabbitmq_stream_s3:byte_offset(),
     status = ready :: ready | {backoff, backoff()} | inflight | complete,
     %% The backoff clock this range was released from, until it delivers. A
     %% retry round proves nothing about the condition that armed it until the
@@ -103,7 +105,7 @@ stays four blocks: flattening them here would undo what the block queue is for.
     %% Where the consumer has read up to. The buffer's own `start_pos` is not a
     %% substitute: it only moves when a whole block falls behind the read, so
     %% up to a block of consumed bytes would keep counting against the window.
-    read_pos :: byte_offset(),
+    read_pos :: rabbitmq_stream_s3:byte_offset(),
 
     %% Fragments ahead of the current one, nearest first and contiguous in
     %% manifest order. The head is what the next transition moves to.
@@ -137,7 +139,7 @@ stays four blocks: flattening them here would undo what the block queue is for.
 }).
 
 -opaque pipeline() :: #pipeline{}.
--type fragment_offset() :: osiris:offset().
+-type fragment_offset() :: rabbitmq_stream_s3:offset().
 -doc "Identifies one outstanding range for as long as it exists.".
 -type request_id() :: pos_integer().
 -doc """
@@ -150,7 +152,12 @@ What the shell needs to start one range GET: the id to record it against, the
 object key, the range, and the fragment it belongs to.
 """.
 -type start_spec() ::
-    {request_id(), rabbitmq_stream_s3:key(), {byte_offset(), byte_offset()}, fragment_offset()}.
+    {
+        request_id(),
+        rabbitmq_stream_s3:key(),
+        {rabbitmq_stream_s3:byte_offset(), rabbitmq_stream_s3:byte_offset()},
+        fragment_offset()
+    }.
 -doc """
 Something that happened while absorbing a delivery which is the core's business,
 not this module's. `empty_completion` is a response that closed without
@@ -203,7 +210,7 @@ arms it.
 %% ------------------------------------------------------------------
 
 -doc "An empty pipeline reading `FragRef` from `Position`.".
--spec new(stream_id(), #fragment_ref{}, byte_offset()) -> pipeline().
+-spec new(stream_id(), #fragment_ref{}, rabbitmq_stream_s3:byte_offset()) -> pipeline().
 new(StreamId, FragRef, Position) ->
     #pipeline{
         stream = StreamId,
@@ -220,7 +227,7 @@ everything about where it was is invalid, but the ids it handed the shell are
 not, so the id counter carries over rather than restarting under frames that may
 still arrive for the ranges it just dropped.
 """.
--spec replace_fragment(#fragment_ref{}, byte_offset(), pipeline()) -> pipeline().
+-spec replace_fragment(#fragment_ref{}, rabbitmq_stream_s3:byte_offset(), pipeline()) -> pipeline().
 replace_fragment(FragRef, Position, #pipeline{stream = StreamId, next_id = NextId}) ->
     P = new(StreamId, FragRef, Position),
     P#pipeline{next_id = NextId}.
@@ -233,7 +240,7 @@ current_fragment(#pipeline{frag_ref = FragRef}) ->
 current_fragment_offset(#pipeline{frag_ref = #fragment_ref{offset = Offset}}) ->
     Offset.
 
--spec read_position(pipeline()) -> byte_offset().
+-spec read_position(pipeline()) -> rabbitmq_stream_s3:byte_offset().
 read_position(#pipeline{read_pos = ReadPos}) ->
     ReadPos.
 
@@ -246,7 +253,8 @@ cannot take yet - there is nothing to serve on the far side of it - and saying
 so keeps a fragment's arrival, rather than a range being issued into it, as what
 moves the reader onto it.
 """.
--spec prefetch(pipeline()) -> undefined | not_found | {#fragment_ref{}, byte_offset()}.
+-spec prefetch(pipeline()) ->
+    undefined | not_found | {#fragment_ref{}, rabbitmq_stream_s3:byte_offset()}.
 prefetch(#pipeline{nexts = [{FragRef, Buffer} | _]}) ->
     case rabbitmq_stream_s3_read_buffer:end_pos(Buffer) of
         ?SEGMENT_HEADER_B -> undefined;
@@ -428,7 +436,11 @@ reset_current(#pipeline{frag_ref = #fragment_ref{offset = CurrentOffset}, reqs =
 Records a range the core has decided to fetch, and returns what starting it
 takes. The range is queued as in flight: the caller starts it in the same pass.
 """.
--spec push(#fragment_ref{}, {byte_offset(), byte_offset()}, pipeline()) ->
+-spec push(
+    #fragment_ref{},
+    {rabbitmq_stream_s3:byte_offset(), rabbitmq_stream_s3:byte_offset()},
+    pipeline()
+) ->
     {start_spec(), pipeline()}.
 push(
     #fragment_ref{offset = Fragment, uid = Uid} = FragRef,
@@ -545,7 +557,7 @@ insert_req(#req{fragment = Fragment} = Req, Reqs) ->
 %% Taking the maximum cannot skip a hole. The buffer is contiguous, so nothing
 %% below its end is missing, and a hole that a short response opened is queued
 %% as its own request (see `complete_req/4`), so it is inside the queue's reach.
--spec frontier(fragment_offset(), pipeline()) -> byte_offset().
+-spec frontier(fragment_offset(), pipeline()) -> rabbitmq_stream_s3:byte_offset().
 frontier(Fragment, #pipeline{reqs = Reqs} = P) ->
     Buffered = buffered_end(Fragment, P),
     case [RangeEnd || #req{fragment = F, range_end = RangeEnd} <- Reqs, F =:= Fragment] of
@@ -912,7 +924,7 @@ has to decide where to go next; `await` means the bytes have not arrived yet.
 The reply is iodata - the blocks the buffer holds - so a range spanning two of
 them is not copied to build one binary. See `rabbitmq_stream_s3_read_buffer`.
 """.
--spec read(byte_offset(), non_neg_integer(), pipeline()) ->
+-spec read(rabbitmq_stream_s3:byte_offset(), non_neg_integer(), pipeline()) ->
     {ok, [binary()], pipeline()} | await | past_end.
 read(Offset, _Bytes, #pipeline{frag_ref = #fragment_ref{size = FragSize}}) when
     Offset >= ?SEGMENT_HEADER_B + FragSize
@@ -1039,7 +1051,8 @@ assert_disjoint([]) ->
 %% The ranges still outstanding, in queue order. Tests describe what S3 answers
 %% rather than which byte range the reader happened to ask for, so they use this
 %% to address a delivery to the right request.
--spec outstanding_ranges(pipeline()) -> [{fragment_offset(), byte_offset(), byte_offset()}].
+-spec outstanding_ranges(pipeline()) ->
+    [{fragment_offset(), rabbitmq_stream_s3:byte_offset(), rabbitmq_stream_s3:byte_offset()}].
 outstanding_ranges(#pipeline{reqs = Reqs}) ->
     [
         {Fragment, RangeStart, RangeEnd}
@@ -1049,7 +1062,8 @@ outstanding_ranges(#pipeline{reqs = Reqs}) ->
 %% The ranges actually on the wire. S3 only answers those, so a test that
 %% describes what S3 says addresses its deliveries with this rather than with
 %% every range the queue holds.
--spec inflight_ranges(pipeline()) -> [{fragment_offset(), byte_offset(), byte_offset()}].
+-spec inflight_ranges(pipeline()) ->
+    [{fragment_offset(), rabbitmq_stream_s3:byte_offset(), rabbitmq_stream_s3:byte_offset()}].
 inflight_ranges(#pipeline{reqs = Reqs}) ->
     [
         {Fragment, RangeStart, RangeEnd}
@@ -1060,7 +1074,7 @@ inflight_ranges(#pipeline{reqs = Reqs}) ->
 %% The id of the range a fragment has outstanding at a position. Tests describe
 %% what S3 answers - a range of bytes - rather than which id the pipeline
 %% happened to mint for it, so this is how they address a delivery.
--spec find_request(fragment_offset(), byte_offset(), pipeline()) ->
+-spec find_request(fragment_offset(), rabbitmq_stream_s3:byte_offset(), pipeline()) ->
     {ok, request_id()} | error.
 find_request(Fragment, RangeStart, #pipeline{reqs = Reqs}) ->
     case

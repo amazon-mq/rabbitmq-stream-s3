@@ -10,6 +10,9 @@
 -include_lib("stdlib/include/assert.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
+
 all() ->
     [
         cut_inside_a_root_fragment,
@@ -65,7 +68,10 @@ cut_on_a_group_boundary(_Config) ->
     ?assertEqual([0, 1, 2, 3, 4, 5], chunk_ids(M, Store1)),
     ?assertEqual([], Created),
     ?assertMatch([#fragment_ref{offset = 6}], Dels),
-    ?assertEqual(binary:part(Manifest#manifest.entries, 0, ?ENTRY_B), M#manifest.entries).
+    ?assertEqual(
+        [rabbitmq_stream_s3_manifest:first_entry(Manifest#manifest.entries)],
+        rabbitmq_stream_s3_manifest:entry_list(M#manifest.entries)
+    ).
 
 failed_write_returns_error(_Config) ->
     {Manifest, Store} = build(spec([3, 3, 3], none), 0),
@@ -215,7 +221,7 @@ build(#{fragments := Frags, grouping := Grouping} = Spec, First) ->
     {RootEntries, Store1} = group(FragEntries, Grouping, Store0),
     F = first_offset(Spec, First),
     Live = lists:nthtail(First, lists:zip(Frags, FragEntries)),
-    {_, ?ENTRY(_, FirstTs, FirstLastTs, _, _, _)} = hd(Live),
+    {_, #entry{first_timestamp = FirstTs, last_timestamp = FirstLastTs}} = hd(Live),
     Held = [C || #{id := Id} = C <- chunks(Spec), Id >= F],
     #{id := LastId, num := LastNum} = lists:last(Held),
     %% Retention removes the root entries entirely below the first offset.
@@ -225,16 +231,16 @@ build(#{fragments := Frags, grouping := Grouping} = Spec, First) ->
         first_timestamp = FirstTs,
         first_last_timestamp = FirstLastTs,
         next_offset = LastId + LastNum,
-        total_size = lists:sum([S || {_, ?ENTRY(_, _, _, _, S, _)} <- Live]),
+        total_size = lists:sum([S || {_, #entry{size = S}} <- Live]),
         epochs = epochs(Held),
-        entries = iolist_to_binary(Root)
+        entries = rabbitmq_stream_s3_manifest:entries(Root)
     },
     ok = rabbitmq_stream_s3_manifest:assert_well_formed(Manifest),
     {Manifest, Store1}.
 
 entry_upper(Entry, Entries, N) ->
     case lists:dropwhile(fun(E) -> E =/= Entry end, Entries) of
-        [_, ?ENTRY(Next, _, _, _, _, _) | _] -> Next;
+        [_, #entry{offset = Next} | _] -> Next;
         [_] -> N
     end.
 
@@ -257,24 +263,26 @@ put_fragment(Chunks, Store) ->
     Uid = rabbitmq_stream_s3:uid(),
     Object = <<?SEGMENT_HEADER/binary, Data/binary, Index/binary>>,
     Size = byte_size(Data),
-    Entry = ?ENTRY(First, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid),
+    Entry = #entry{
+        offset = First, first_timestamp = FirstTs, last_timestamp = LastTs, size = Size, uid = Uid
+    },
     {Entry, Store#{{fragment, First, Uid} => Object}}.
 
 group(Entries, none, Store) ->
     {Entries, Store};
 group(Entries, {kilo, Size}, Store0) ->
     {Groups, Store1} = group(Entries, Size, Store0),
-    {Plain, Rest} = lists:splitwith(fun(?ENTRY(_, _, _, K, _, _)) -> K =/= 0 end, Groups),
-    {Kilos, Store2} = put_groups(Plain, Size, ?MANIFEST_KIND_KILO_GROUP, Store1),
+    {Plain, Rest} = lists:splitwith(fun(#entry{kind = K}) -> K =/= fragment end, Groups),
+    {Kilos, Store2} = put_groups(Plain, Size, kilo_group, Store1),
     {Kilos ++ Rest, Store2};
 group(Entries, Size, Store) ->
-    put_groups(Entries, Size, ?MANIFEST_KIND_GROUP, Store).
+    put_groups(Entries, Size, group, Store).
 
 %% Factor the oldest entries into groups of `Size', as rebalancing does, and
 %% leave the remainder in the root.
 put_groups(Entries, Size, Kind, Store) when length(Entries) > Size ->
     {Children, Rest} = lists:split(Size, Entries),
-    {Entry, Store1} = put_group(Kind, iolist_to_binary(Children), Store),
+    {Entry, Store1} = put_group(Kind, Children, Store),
     {More, Store2} = put_groups(Rest, Size, Kind, Store1),
     {[Entry | More], Store2};
 put_groups(Entries, _Size, _Kind, Store) ->
@@ -282,9 +290,12 @@ put_groups(Entries, _Size, _Kind, Store) ->
 
 put_group(Kind, Children, Store) ->
     Uid = rabbitmq_stream_s3:uid(),
-    ?ENTRY(First, FirstTs, _, _, _, _, _) = Children,
-    ?ENTRY(_, _, LastTs, _, _, _) = binary:part(Children, byte_size(Children) - ?ENTRY_B, ?ENTRY_B),
-    {?ENTRY(First, FirstTs, LastTs, Kind, 0, Uid), Store#{{group, First, Kind, Uid} => Children}}.
+    [#entry{offset = First, first_timestamp = FirstTs} | _] = Children,
+    #entry{last_timestamp = LastTs} = lists:last(Children),
+    Entry = #entry{
+        offset = First, first_timestamp = FirstTs, last_timestamp = LastTs, kind = Kind, uid = Uid
+    },
+    {Entry, Store#{{group, First, Kind, Uid} => rabbitmq_stream_s3_manifest:entries(Children)}}.
 
 %% ------------------------------------------------------------------
 %% Running and inspecting
@@ -303,7 +314,9 @@ run(Manifest, ChunkId, Store0) ->
             {ok, Uid}
         end,
         write_group := fun(Kind, Children) ->
-            {?ENTRY(_, _, _, _, _, Uid), S} = put_group(Kind, Children, get(Ref)),
+            {#entry{uid = Uid}, S} = put_group(
+                Kind, rabbitmq_stream_s3_manifest:entry_list(Children), get(Ref)
+            ),
             put(Ref, S),
             {ok, Uid}
         end
@@ -394,10 +407,20 @@ epochs(Chunks) ->
 timestamps_match(Entries, Store) ->
     lists:all(
         fun(Entry) -> entry_timestamps(Entry, Store) =/= mismatch end,
-        [E || <<E:?ENTRY_B/binary>> <= Entries]
+        rabbitmq_stream_s3_manifest:entry_list(Entries)
     ).
 
-entry_timestamps(?ENTRY(O, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid), Store) ->
+entry_timestamps(
+    #entry{
+        offset = O,
+        first_timestamp = FirstTs,
+        last_timestamp = LastTs,
+        kind = fragment,
+        size = Size,
+        uid = Uid
+    },
+    Store
+) ->
     Object = maps:get({fragment, O, Uid}, Store),
     Start = ?SEGMENT_HEADER_B + Size,
     Index = binary:part(Object, Start, byte_size(Object) - Start),
@@ -406,9 +429,15 @@ entry_timestamps(?ENTRY(O, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid),
         {FirstTs, LastTs} -> {FirstTs, LastTs};
         _ -> mismatch
     end;
-entry_timestamps(?ENTRY(O, FirstTs, LastTs, Kind, 0, Uid), Store) ->
+entry_timestamps(
+    #entry{offset = O, first_timestamp = FirstTs, last_timestamp = LastTs, kind = Kind, uid = Uid},
+    Store
+) ->
     Children = maps:get({group, O, Kind, Uid}, Store),
-    Spans = [entry_timestamps(C, Store) || <<C:?ENTRY_B/binary>> <= Children],
+    Spans = [
+        entry_timestamps(C, Store)
+     || C <- rabbitmq_stream_s3_manifest:entry_list(Children)
+    ],
     case lists:member(mismatch, Spans) of
         false ->
             {ChildFirst, _} = hd(Spans),

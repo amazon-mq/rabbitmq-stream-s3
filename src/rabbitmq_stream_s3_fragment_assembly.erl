@@ -23,37 +23,37 @@ size threshold. Does not perform I/O.
 -export_type([state/0, chunk/0, fragment_meta/0]).
 
 -type chunk() :: #{
-    chunk_id := osiris:offset(),
-    epoch := osiris:epoch(),
+    chunk_id := rabbitmq_stream_s3:offset(),
+    epoch := rabbitmq_stream_s3:epoch(),
     timestamp := osiris:timestamp(),
     num_records := non_neg_integer(),
     data_size := non_neg_integer(),
-    position := non_neg_integer(),
-    next_position := non_neg_integer(),
-    segment_offset := osiris:offset(),
+    position := rabbitmq_stream_s3:byte_offset(),
+    next_position := rabbitmq_stream_s3:byte_offset(),
+    segment_offset := rabbitmq_stream_s3:offset(),
     crc := non_neg_integer()
 }.
 
 -record(span, {
-    segment_offset :: osiris:offset(),
-    start_pos :: non_neg_integer(),
-    end_pos :: non_neg_integer()
+    segment_offset :: rabbitmq_stream_s3:offset(),
+    start_pos :: rabbitmq_stream_s3:byte_offset(),
+    end_pos :: rabbitmq_stream_s3:byte_offset()
 }).
 
 -record(chunk_meta, {
-    chunk_id :: osiris:offset(),
+    chunk_id :: rabbitmq_stream_s3:offset(),
     timestamp :: osiris:timestamp(),
-    position :: non_neg_integer(),
-    segment_offset :: osiris:offset(),
+    position :: rabbitmq_stream_s3:byte_offset(),
+    segment_offset :: rabbitmq_stream_s3:offset(),
     crc :: non_neg_integer()
 }).
 
 -record(state, {
     target_size :: non_neg_integer(),
-    first_offset :: osiris:offset() | undefined,
+    first_offset :: rabbitmq_stream_s3:offset() | undefined,
     first_timestamp :: osiris:timestamp() | undefined,
     last_timestamp :: osiris:timestamp() | undefined,
-    next_offset :: osiris:offset() | undefined,
+    next_offset :: rabbitmq_stream_s3:offset() | undefined,
     %% Payload bytes accumulated (for cut decision).
     payload_size = 0 :: non_neg_integer(),
     %% On-disk bytes accumulated (for manifest size field).
@@ -70,19 +70,19 @@ size threshold. Does not perform I/O.
 -type state() :: #state{}.
 
 -type fragment_meta() :: #{
-    first_offset := osiris:offset(),
+    first_offset := rabbitmq_stream_s3:offset(),
     first_timestamp := osiris:timestamp(),
     last_timestamp := osiris:timestamp(),
-    next_offset := osiris:offset(),
+    next_offset := rabbitmq_stream_s3:offset(),
     size := non_neg_integer(),
     num_chunks := non_neg_integer(),
     %% The last chunk ID in each epoch of the fragment's chunks, oldest first.
     epochs := rabbitmq_stream_s3_manifest:epochs(),
     spans := [
         {
-            SegmentOffset :: osiris:offset(),
-            StartPos :: non_neg_integer(),
-            EndPos :: non_neg_integer()
+            SegmentOffset :: rabbitmq_stream_s3:offset(),
+            StartPos :: rabbitmq_stream_s3:byte_offset(),
+            EndPos :: rabbitmq_stream_s3:byte_offset()
         }
     ],
     index_records => binary()

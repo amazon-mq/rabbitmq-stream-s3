@@ -50,6 +50,8 @@ manifest row.
 -include("include/logging.hrl").
 -include_lib("kernel/include/logger.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+
 -define(TABLE, rabbitmq_stream_s3_manifest_cache).
 
 -define(C_RESYNCS_REQUESTED, 1).
@@ -113,7 +115,7 @@ manifest row.
     %% The member's epoch. Manifest-driven local retention trims only against a
     %% manifest cached in this epoch. `undefined' when unknown, which never
     %% trims.
-    epoch :: osiris:epoch() | undefined,
+    epoch :: rabbitmq_stream_s3:epoch() | undefined,
     %% Monitor ref for the osiris member that registered this context. When the
     %% member goes down the context is dropped; see handle_info/2.
     mref :: reference()
@@ -216,10 +218,15 @@ doing nothing destructive.
 -spec get_range(stream_id()) -> rabbitmq_stream_s3:range().
 get_range(StreamId) ->
     case lookup(StreamId) of
-        [{_, #manifest{entries = <<>>}, _}] -> empty;
-        [{_, #manifest{first_offset = First, next_offset = Next}, _}] -> {First, Next};
-        [{_, pending, _}] -> empty;
-        [] -> empty
+        [{_, #manifest{first_offset = First, next_offset = Next} = Manifest, _}] ->
+            case rabbitmq_stream_s3_manifest:is_empty(Manifest) of
+                true -> empty;
+                false -> {First, Next}
+            end;
+        [{_, pending, _}] ->
+            empty;
+        [] ->
+            empty
     end.
 
 %% The table goes with the plugin's supervision tree, while readers can outlive
@@ -336,7 +343,7 @@ local retention compares with the epoch of the cached manifest.
     file:filename_all(),
     atomics:atomics_ref(),
     counters:counters_ref(),
-    osiris:epoch() | undefined
+    rabbitmq_stream_s3:epoch() | undefined
 ) -> ok | {error, noproc | shutdown | timeout}.
 register_replica_context(StreamId, MemberPid, Dir, Shared, Counter, Epoch) ->
     try
@@ -357,7 +364,7 @@ The epoch of this node's member of the stream, if `Shared` is the `shared`
 atomics of the member whose context is registered. `undefined` once the member
 has been replaced.
 """.
--spec context_epoch(stream_id(), atomics:atomics_ref()) -> osiris:epoch() | undefined.
+-spec context_epoch(stream_id(), atomics:atomics_ref()) -> rabbitmq_stream_s3:epoch() | undefined.
 context_epoch(StreamId, Shared) ->
     try
         gen_server:call(?MODULE, {context_epoch, StreamId, Shared})
@@ -555,17 +562,20 @@ handle_call({evaluate_local_retention, StreamId}, _From, #state{contexts = Ctxs}
         case maps:get(StreamId, Ctxs, undefined) of
             #replica_ctx{} = Ctx ->
                 with_manifest(StreamId, #{
-                    resolved => fun
-                        (#manifest{entries = <<>>}) ->
-                            %% No remote tier yet: nothing has been uploaded,
-                            %% so no local segment is safe to delete. Returning
-                            %% early also avoids feeding the empty manifest's
-                            %% -1 first_timestamp sentinel into the counter
-                            %% (see run_local_retention).
-                            ok;
-                        (#manifest{} = Manifest) ->
-                            run_local_retention(StreamId, Manifest, Ctx),
-                            ok
+                    resolved => fun(#manifest{} = Manifest) ->
+                        case rabbitmq_stream_s3_manifest:is_empty(Manifest) of
+                            true ->
+                                %% No remote tier yet: nothing has been
+                                %% uploaded, so no local segment is safe to
+                                %% delete. Returning early also avoids feeding
+                                %% the empty manifest's -1 first_timestamp
+                                %% sentinel into the counter (see
+                                %% run_local_retention).
+                                ok;
+                            false ->
+                                run_local_retention(StreamId, Manifest, Ctx),
+                                ok
+                        end
                     end,
                     pending => fun() -> {error, manifest_not_resolved} end
                 });
@@ -951,18 +961,19 @@ run_local_retention(
 %% on sync. Without this, the counters reflect only the local tier until the
 %% first retention evaluation or edit arrives, which may never happen on an idle
 %% stream.
-seed_first_offset_counter(_StreamId, #manifest{entries = <<>>}, _Ctxs) ->
-    ok;
 seed_first_offset_counter(
-    StreamId, #manifest{first_offset = ManifestFirst, first_timestamp = ManifestFirstTs}, Ctxs
+    StreamId,
+    #manifest{first_offset = ManifestFirst, first_timestamp = ManifestFirstTs} = Manifest,
+    Ctxs
 ) ->
+    IsEmpty = rabbitmq_stream_s3_manifest:is_empty(Manifest),
     case maps:get(StreamId, Ctxs, undefined) of
-        #replica_ctx{counter = Cnt} ->
+        #replica_ctx{counter = Cnt} when not IsEmpty ->
             LocalFirst = counters:get(Cnt, ?C_OSIRIS_LOG_FIRST_OFFSET),
             counters:put(Cnt, ?C_OSIRIS_LOG_FIRST_OFFSET, min(LocalFirst, ManifestFirst)),
             LocalFirstTs = counters:get(Cnt, ?C_OSIRIS_LOG_FIRST_TIMESTAMP),
             counters:put(Cnt, ?C_OSIRIS_LOG_FIRST_TIMESTAMP, min(LocalFirstTs, ManifestFirstTs));
-        undefined ->
+        _ ->
             ok
     end.
 

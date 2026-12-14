@@ -17,6 +17,17 @@ tier.
 -include("include/rabbitmq_stream_s3.hrl").
 -include("include/logging.hrl").
 
+-export_record([remote_location]).
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
+
+-record #remote_location{
+    position :: rabbitmq_stream_s3:byte_offset(),
+    chunk_id :: rabbitmq_stream_s3:offset(),
+    fragment_ref :: #fragment_ref{},
+    iterator :: rabbitmq_stream_s3_fragment_iterator:iterator()
+}.
+
 -define(DOMAIN, #{domain => ?RMQLOG_DOMAIN_STREAM_S3}).
 
 -behaviour(osiris_log_reader).
@@ -93,15 +104,15 @@ tier.
     pid :: pid(),
     stream :: stream_id(),
     transport :: tcp | ssl,
-    next_offset :: osiris:offset(),
+    next_offset :: rabbitmq_stream_s3:offset(),
     shared :: atomics:atomics_ref(),
-    fragment :: osiris:offset(),
-    position :: byte_offset(),
+    fragment :: rabbitmq_stream_s3:offset(),
+    position :: rabbitmq_stream_s3:byte_offset(),
     filter :: osiris_bloom:mstate() | undefined,
     chunk_selector :: all | user_data,
     %% The epoch and ID of the last chunk read from the remote tier. The
     %% handoff to the local tier checks it against the local log's timeline.
-    last :: {osiris:epoch(), osiris:offset()} | undefined
+    last :: {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()} | undefined
 }).
 
 -record(?MODULE, {
@@ -111,7 +122,7 @@ tier.
 }).
 
 -record(remote_iterator, {
-    next_offset :: osiris:offset(),
+    next_offset :: rabbitmq_stream_s3:offset(),
     data :: binary()
 }).
 
@@ -134,7 +145,6 @@ tier.
 -ifdef(TEST).
 -export([
     maybe_become_remote/2,
-    find_fragment/3,
     find_index_position/2,
     resolve_remote_location/2,
     resolve_first_lookup/1,
@@ -313,19 +323,21 @@ resolve_remote_location(Offset, #{name := StreamId, shared := Shared}) when
                         %% Emulate osiris_log's behavior: attach at the
                         %% beginning of the stream.
                         resolve_first(StreamId, FirstOffset);
-                    (#manifest{entries = Entries} = Manifest) when
-                        byte_size(Entries) >= ?ENTRY_B
-                    ->
-                        find_position({offset, Offset}, Manifest, StreamId);
-                    (#manifest{}) ->
-                        %% The remote manifest has no fragment entries (the
-                        %% remote tier is behind the local floor, or retention
-                        %% emptied it). The offset is below the local floor and
-                        %% no remote fragment can serve it, so emulate
-                        %% osiris_log and attach at the local first offset
-                        %% rather than crashing in find_fragment on an empty
-                        %% entry array.
-                        {local, first}
+                    (#manifest{} = Manifest) ->
+                        case rabbitmq_stream_s3_manifest:is_empty(Manifest) of
+                            false ->
+                                find_position({offset, Offset}, Manifest, StreamId);
+                            true ->
+                                %% The remote manifest has no fragment entries
+                                %% (the remote tier is behind the local floor,
+                                %% or retention emptied it). The offset is
+                                %% below the local floor and no remote fragment
+                                %% can serve it, so emulate osiris_log and
+                                %% attach at the local first offset rather than
+                                %% crashing in find_fragment on an empty entry
+                                %% array.
+                                {local, first}
+                        end
                 end,
                 %% Not yet resolved (explicitly pending) or no row at all: the
                 %% remote tier's extent is unknown either way and the offset
@@ -350,8 +362,8 @@ resolve_remote_location({timestamp, Ts} = Spec, #{name := StreamId}) ->
             ->
                 resolve_first(StreamId, FirstOffset);
             (#manifest{entries = Entries} = Manifest) ->
-                case rabbitmq_stream_s3_array:last(?ENTRY_B, Entries) of
-                    ?ENTRY(_O, _FTs, LTs, _, _, _) when LTs >= Ts ->
+                case rabbitmq_stream_s3_manifest:last_entry(Entries) of
+                    #entry{last_timestamp = LTs} when LTs >= Ts ->
                         find_position({timestamp, Ts}, Manifest, StreamId);
                     _ ->
                         {local, Spec}
@@ -803,7 +815,7 @@ iodata_prefix([], Len, _Acc) ->
 %% TODO: revise this comment as more moves into the server.
 -spec read_header(#remote{}) ->
     {ok, osiris_log:header_map(), #remote{}}
-    | {become_local, osiris:offset(), #remote{}}
+    | {become_local, rabbitmq_stream_s3:offset(), #remote{}}
     | {end_of_stream, #remote{}}
     | {error, timeout}
     | {error, {remote_reader_down, term()}}.
@@ -1042,7 +1054,9 @@ check_local_timeline(StreamId, {_, ChunkId} = Last, #{dir := Dir}) ->
 
 %% Close the consumer, as a CRC failure does, so that it resubscribes on the new
 %% timeline.
--spec timeline_changed(stream_id(), {osiris:epoch(), osiris:offset()}, list(), string()) ->
+-spec timeline_changed(
+    stream_id(), {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}, list(), string()
+) ->
     no_return().
 timeline_changed(StreamId, Last, Epochs, Source) ->
     ?LOG_WARNING(
@@ -1206,13 +1220,13 @@ check_remote_timeline(StreamId, Last) ->
     }).
 
 -spec find_position(
-    {offset, osiris:offset()} | {timestamp, osiris:timestamp()},
+    {offset, rabbitmq_stream_s3:offset()} | {timestamp, osiris:timestamp()},
     #manifest{},
     stream_id()
 ) -> {ok, #remote_location{}} | {error, any()}.
 find_position(Spec, #manifest{} = Manifest, StreamId) ->
-    GetGroupFun = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
-    case find_fragment(Manifest#manifest.entries, Spec, GetGroupFun) of
+    GetGroupFun = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
+    case rabbitmq_stream_s3_manifest:find_fragment(Manifest#manifest.entries, Spec, GetGroupFun) of
         {ok, #fragment_ref{offset = FragmentOffset, uid = Uid, size = Size} = FragRef} ->
             %% Download the index from the fragment to find the exact chunk position.
             IdxStartPos = ?SEGMENT_HEADER_B + Size,
@@ -1259,7 +1273,7 @@ find_position(Spec, #manifest{} = Manifest, StreamId) ->
 %% object. Resolution against the complete prefix still yields a valid
 %% position and forward iteration recovers the unindexed tail chunk, so this
 %% is tolerated rather than rejected, but it must not pass silently.
--spec warn_on_partial_index(stream_id(), osiris:offset(), binary()) -> ok.
+-spec warn_on_partial_index(stream_id(), rabbitmq_stream_s3:offset(), binary()) -> ok.
 warn_on_partial_index(StreamId, FragmentOffset, IndexData) ->
     case partial_index_bytes(IndexData) of
         0 ->
@@ -1284,65 +1298,6 @@ warn_on_partial_index(StreamId, FragmentOffset, IndexData) ->
 -spec partial_index_bytes(binary()) -> non_neg_integer().
 partial_index_bytes(IndexData) ->
     byte_size(IndexData) rem ?INDEX_RECORD_B.
-
--doc """
-Finds the manifest entry which contains the requested offset or timestamp.
-
-This scans the entries array in logarithmic time. If the offset/timestamp
-being searched for is within a group, the group will be fetched with `GetGroup`
-and then searched recursively.
-""".
--spec find_fragment(
-    rabbitmq_stream_s3:entries(),
-    {offset, osiris:offset()} | {timestamp, osiris:timestamp()},
-    fun((#group_ref{}) -> {ok, rabbitmq_stream_s3:entries()} | {error, any()})
-) -> {ok, #fragment_ref{}} | {error, {group_fetch_failed, term()}}.
-find_fragment(Entries, Spec, GetGroup) ->
-    PartitionPredicate =
-        case Spec of
-            {offset, Offset} ->
-                fun(?ENTRY(O, _FTs, _LTs, _K, _Sz, _Uid, _)) -> Offset >= O end;
-            {timestamp, Ts} ->
-                %% Strict, like the chunk-level predicate in
-                %% `find_index_position/2'. A fragment whose last_ts equals Ts
-                %% contains the chunk at that timestamp, so it must not be
-                %% skipped. Compare Osiris, which treats a segment as too old
-                %% only when Ts is strictly greater than its end timestamp.
-                fun(?ENTRY(_O, _FTs, LTs, _K, _Sz, _Uid, _)) -> Ts > LTs end
-        end,
-    Idx0 = rabbitmq_stream_s3_array:partition_point(
-        PartitionPredicate,
-        ?ENTRY_B,
-        Entries
-    ),
-    NumEntries = byte_size(Entries) div ?ENTRY_B,
-    Idx =
-        case Spec of
-            {offset, _} -> saturating_decr(Idx0);
-            {timestamp, _} -> min(Idx0, NumEntries - 1)
-        end,
-    case rabbitmq_stream_s3_array:at(Idx, ?ENTRY_B, Entries) of
-        ?ENTRY(EntryOffset, _FTs, _LTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid, _) ->
-            {ok, #fragment_ref{offset = EntryOffset, uid = Uid, size = Size}};
-        ?ENTRY(GroupOffset, _FTs, _LTs, Kind, _Sz, Uid, _) ->
-            %% Download the group and search recursively within that. The group
-            %% object can be missing (a retention deferred-deletion window) or
-            %% briefly unfetchable (a transient S3 error surviving retries);
-            %% surface that as an error so the caller fails the read setup
-            %% cleanly rather than crashing the consumer on a badmatch.
-            ?LOG_DEBUG(
-                "Entry is not a fragment. Searching within group ~b kind ~b",
-                [GroupOffset, Kind],
-                ?DOMAIN
-            ),
-            GroupRef = #group_ref{uid = Uid, kind = Kind, offset = GroupOffset},
-            case GetGroup(GroupRef) of
-                {ok, GroupEntries} ->
-                    find_fragment(GroupEntries, Spec, GetGroup);
-                {error, Reason} ->
-                    {error, {group_fetch_failed, Reason}}
-            end
-    end.
 
 find_index_position(IndexData, Spec) ->
     %% Osiris prefers different chunk boundaries for offset and timestamp
@@ -1399,33 +1354,36 @@ advance_past_current(Iterator) ->
         {error, _} -> Iterator
     end.
 
+resolve_first_remote(StreamId, FirstOffset, Manifest) ->
+    GetGroupFun = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
+    Iterator = rabbitmq_stream_s3_fragment_iterator:init(Manifest, FirstOffset, GetGroupFun),
+    Lookup = rabbitmq_stream_s3_fragment_iterator:next(Iterator),
+    case resolve_first_lookup(Lookup) of
+        {remote, Location} ->
+            {ok, Location};
+        {local, first} ->
+            {local, first};
+        {retry, Reason} ->
+            %% A transient group fetch failed while descending to the first
+            %% fragment. Failing the read setup (rather than falling back to
+            %% the local tier) makes the consumer retry instead of silently
+            %% skipping the remote range below the local floor.
+            {error, Reason}
+    end.
+
 resolve_first(StreamId, FirstOffset) ->
     rabbitmq_stream_s3_manifest_replica:with_manifest(StreamId, #{
-        resolved => fun
-            (#manifest{entries = Entries} = Manifest) when byte_size(Entries) >= ?ENTRY_B ->
-                GetGroupFun = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
-                Iterator = rabbitmq_stream_s3_fragment_iterator:init(
-                    Manifest, FirstOffset, GetGroupFun
-                ),
-                Lookup = rabbitmq_stream_s3_fragment_iterator:next(Iterator),
-                case resolve_first_lookup(Lookup) of
-                    {remote, Location} ->
-                        {ok, Location};
-                    {local, first} ->
-                        {local, first};
-                    {retry, Reason} ->
-                        %% A transient group fetch failed while descending to
-                        %% the first fragment. Failing the read setup (rather
-                        %% than falling back to the local tier) makes the
-                        %% consumer retry instead of silently skipping the
-                        %% remote range below the local floor.
-                        {error, Reason}
-                end;
-            (#manifest{}) ->
-                %% No fragment entries: the remote tier is empty here (behind
-                %% the local floor, or retention emptied it), so the local
-                %% first offset is the oldest data that exists.
-                {local, first}
+        resolved => fun(#manifest{} = Manifest) ->
+            case rabbitmq_stream_s3_manifest:is_empty(Manifest) of
+                false ->
+                    resolve_first_remote(StreamId, FirstOffset, Manifest);
+                true ->
+                    %% No fragment entries: the remote tier is empty here
+                    %% (behind the local floor, or retention emptied it),
+                    %% so the local first offset is the oldest data that
+                    %% exists.
+                    {local, first}
+            end
         end,
         %% Unreachable from the resolution clauses in steady state (they only
         %% call in after observing a resolved manifest, and a row is never
@@ -1469,20 +1427,24 @@ resolve_first_lookup({error, {group_fetch_failed, _} = Reason}) ->
 
 -type read_result(Data) ::
     {ok, Data}
-    | {next_fragment, osiris:offset()}
-    | {become_local, osiris:offset()}
+    | {next_fragment, rabbitmq_stream_s3:offset()}
+    | {become_local, rabbitmq_stream_s3:offset()}
     | end_of_stream
     | {error, timeout}
     | {error, {remote_reader_down, term()}}.
 
--spec read(pid(), byte_offset(), pos_integer(), rabbitmq_stream_s3_remote_reader:hint()) ->
+-spec read(
+    pid(), rabbitmq_stream_s3:byte_offset(), pos_integer(), rabbitmq_stream_s3_remote_reader:hint()
+) ->
     read_result(binary()).
 read(RemoteReader, Offset, Bytes, Hint) ->
     read(RemoteReader, Offset, Bytes, Hint, read, 1).
 
 %% As `read/4`, but without flattening the reader's blocks into one binary. For
 %% callers that hand the bytes on as iodata; see `rabbitmq_stream_s3_remote_reader:read/4`.
--spec read_iodata(pid(), byte_offset(), pos_integer(), rabbitmq_stream_s3_remote_reader:hint()) ->
+-spec read_iodata(
+    pid(), rabbitmq_stream_s3:byte_offset(), pos_integer(), rabbitmq_stream_s3_remote_reader:hint()
+) ->
     read_result([binary()]).
 read_iodata(RemoteReader, Offset, Bytes, Hint) ->
     read(RemoteReader, Offset, Bytes, Hint, read_iodata, 1).
@@ -1748,7 +1710,11 @@ resolve_empty_local_log_uses_remote_tier_test_() ->
             %% Fresh shared atomics: first_chunk_id = -1 (empty local log).
             Shared = osiris_log_shared:new(),
             %% Remote tier covers [10, 30) with one fragment entry.
-            Entries = ?ENTRY(10, 1000, 2000, ?MANIFEST_KIND_FRAGMENT, 200, 42),
+            Entries = rabbitmq_stream_s3_manifest:entries([
+                #entry{
+                    offset = 10, first_timestamp = 1000, last_timestamp = 2000, size = 200, uid = 42
+                }
+            ]),
             Manifest = #manifest{first_offset = 10, next_offset = 30, entries = Entries},
             ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Manifest),
             Config = #{name => StreamId, shared => Shared},
@@ -1769,117 +1735,6 @@ resolve_empty_local_log_uses_remote_tier_test_() ->
                 )
             ]
         end}.
-
-find_fragment_test() ->
-    Ts = erlang:system_time(millisecond),
-    Size = 200,
-    FragmentEntries = <<
-        ?ENTRY(
-            (N * 20),
-            (Ts - 2000 + N * 20),
-            (Ts - 2000 + (N + 1) * 20),
-            ?MANIFEST_KIND_FRAGMENT,
-            Size,
-            N
-        )
-     || N <- lists:seq(0, 100)
-    >>,
-    %% Factor out those fragments into a group.
-    NextFragmentEntries = <<
-        ?ENTRY(
-            (N * 20),
-            (Ts - 2000 + N * 20),
-            (Ts - 2000 + (N + 1) * 20),
-            ?MANIFEST_KIND_FRAGMENT,
-            Size,
-            N
-        )
-     || N <- lists:seq(101, 150)
-    >>,
-    GroupUid = rabbitmq_stream_s3:uid(),
-    Entries = ?ENTRY(
-        0,
-        (Ts - 2000),
-        Ts,
-        ?MANIFEST_KIND_GROUP,
-        0,
-        GroupUid,
-        NextFragmentEntries
-    ),
-    GetGroup = fun(#group_ref{uid = Uid, kind = Kind, offset = Offset}) ->
-        ?assertEqual(GroupUid, Uid),
-        ?assertEqual(?MANIFEST_KIND_GROUP, Kind),
-        ?assertEqual(0, Offset),
-        {ok, FragmentEntries}
-    end,
-    FindFragment2 = fun(Spec) ->
-        {ok, #fragment_ref{offset = FoundOffset}} = find_fragment(Entries, Spec, GetGroup),
-        FoundOffset
-    end,
-    %% The new fragments can be found normally.
-    ?assertEqual(2040, FindFragment2({offset, 2050})),
-    ?assertEqual(3000, FindFragment2({offset, 10_000})),
-    %% The group's fragments can be found recursively.
-    ?assertEqual(0, FindFragment2({offset, 0})),
-    ?assertEqual(40, FindFragment2({offset, 50})),
-    ?assertEqual(40, FindFragment2({timestamp, Ts - 2000 + 50})),
-    %% Offset and timestamp assertions on flat fragment lists are omitted here;
-    %% they are covered by the property-based tests in unit_SUITE.
-    ok.
-
-%% A group object can be missing (a retention deferred-deletion window) or
-%% briefly unfetchable (a transient S3 error surviving retries). find_fragment
-%% must surface a clean error rather than crash the consumer on a badmatch.
-find_fragment_group_fetch_error_is_surfaced_test() ->
-    GroupUid = rabbitmq_stream_s3:uid(),
-    Entries = ?ENTRY(0, 1000, 2000, ?MANIFEST_KIND_GROUP, 0, GroupUid),
-    GetGroup = fun(#group_ref{}) -> {error, not_found} end,
-    ?assertEqual(
-        {error, {group_fetch_failed, not_found}},
-        find_fragment(Entries, {offset, 5}, GetGroup)
-    ),
-    ?assertEqual(
-        {error, {group_fetch_failed, not_found}},
-        find_fragment(Entries, {timestamp, 1500}, GetGroup)
-    ).
-
-find_fragment_timestamp_boundary_test() ->
-    %% A flat fragment list (no group), so this isolates fragment selection.
-    %% Each fragment owns 100 offsets and a 1000-unit timestamp span, with a
-    %% gap between fragments so the boundary case is unambiguous.
-    Size = 200,
-    Fragments = [
-        %% {Offset, FirstTs, LastTs}
-        {0, 1000, 2000},
-        {100, 2100, 3000},
-        {200, 3100, 4000}
-    ],
-    Entries = <<
-        ?ENTRY(O, FTs, LTs, ?MANIFEST_KIND_FRAGMENT, Size, N)
-     || {N, {O, FTs, LTs}} <- lists:enumerate(0, Fragments)
-    >>,
-    NoGroup = fun(_) -> error(unexpected_group_fetch) end,
-    FindFragment2 = fun(Spec) ->
-        {ok, #fragment_ref{offset = FoundOffset}} = find_fragment(Entries, Spec, NoGroup),
-        FoundOffset
-    end,
-    %% A timestamp strictly inside a fragment resolves to that fragment.
-    ?assertEqual(0, FindFragment2({timestamp, 1500})),
-    ?assertEqual(100, FindFragment2({timestamp, 2500})),
-    %% A timestamp in the gap above a fragment snaps to the later fragment,
-    %% matching the right-boundary preference Osiris uses for timestamps.
-    ?assertEqual(100, FindFragment2({timestamp, 2050})),
-    %% Timestamps before the first and after the last fragment clamp to the ends.
-    ?assertEqual(0, FindFragment2({timestamp, 500})),
-    ?assertEqual(200, FindFragment2({timestamp, 5000})),
-    %% The boundary case. A timestamp equal to a fragment's last_ts must resolve
-    %% to that fragment, since the chunk at that timestamp is the fragment's last
-    %% chunk and lives there. Selecting the next fragment skips it. This mirrors
-    %% Osiris, whose segment search treats a segment as too old only when the
-    %% timestamp is strictly greater than the segment's end timestamp.
-    ?assertEqual(0, FindFragment2({timestamp, 2000})),
-    ?assertEqual(100, FindFragment2({timestamp, 3000})),
-    ok.
 
 find_index_position_test() ->
     Ts = erlang:system_time(millisecond),

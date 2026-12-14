@@ -64,7 +64,7 @@ Zero indicates that the manifest has not been created yet.
 
 -type entry() :: #{
     uid := rabbitmq_stream_s3:uid(),
-    epoch := osiris:epoch(),
+    epoch := rabbitmq_stream_s3:epoch(),
     revision := revision()
 }.
 
@@ -228,11 +228,12 @@ modifications which would inconvenience the successor writer.
 -spec put(
     stream_id(),
     Q :: rabbit_amqqueue:name() | term(),
-    osiris:epoch(),
+    rabbitmq_stream_s3:epoch(),
     Expected :: revision(),
     rabbitmq_stream_s3:uid()
 ) ->
-    {ok, Old :: {rabbitmq_stream_s3:uid(), osiris:epoch()} | undefined, New :: revision()}
+    {ok, Old :: {rabbitmq_stream_s3:uid(), rabbitmq_stream_s3:epoch()} | undefined,
+        New :: revision()}
     | {error, {conflict, entry()}}
     | {error, not_found}
     | {error, any()}.
@@ -241,8 +242,8 @@ put(StreamId, Reference, Epoch, ExpectedRevision, Uid) when
 ->
     do_put(StreamId, Reference, Epoch, ExpectedRevision, Uid).
 
--spec do_put(stream_id(), term(), osiris:epoch(), revision(), rabbitmq_stream_s3:uid()) ->
-    {ok, {rabbitmq_stream_s3:uid(), osiris:epoch()} | undefined, revision()}
+-spec do_put(stream_id(), term(), rabbitmq_stream_s3:epoch(), revision(), rabbitmq_stream_s3:uid()) ->
+    {ok, {rabbitmq_stream_s3:uid(), rabbitmq_stream_s3:epoch()} | undefined, revision()}
     | {error, {conflict, entry()}}
     | {error, not_found}
     | {error, any()}.

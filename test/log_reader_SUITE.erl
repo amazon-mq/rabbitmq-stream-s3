@@ -21,6 +21,8 @@ is the only source for old data.
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
+
 -import(rabbitmq_stream_s3_test_helpers, [
     start_writer/2,
     start_writer/3,
@@ -128,12 +130,20 @@ init_per_testcase(TestCase, Config) ->
 
 end_per_testcase(_TestCase, Config) ->
     WriterCfg = ?config(writer_cfg, Config),
-    catch osiris_writer:stop(WriterCfg),
+    try
+        osiris_writer:stop(WriterCfg)
+    catch
+        _:_ -> ok
+    end,
     %% Restore the default API backend if a test swapped in the fault backend.
     application:set_env(
         rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fs
     ),
-    catch rabbitmq_stream_s3_api_fault:reset(),
+    try
+        rabbitmq_stream_s3_api_fault:reset()
+    catch
+        _:_ -> ok
+    end,
     %% Restore the default prefetch sizing if a test shrank it, including the
     %% copy published at boot; see `pipeline_within_fragments/0`.
     application:unset_env(rabbitmq_stream_s3, prefetch_request_size),
@@ -525,8 +535,8 @@ read_continues_on_a_fragment_replaced_at_its_offset(Config) ->
     ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
 
     {Manifest, Epoch} = rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
-    ?ENTRY(0, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, OldUid, Rest) =
-        Manifest#manifest.entries,
+    [#entry{offset = 0, kind = fragment, uid = OldUid} = Old | Rest] =
+        rabbitmq_stream_s3_manifest:entry_list(Manifest#manifest.entries),
     NewUid = OldUid bxor 16#ffffffff,
     OldKey = rabbitmq_stream_s3:fragment_key(StreamId, 0, OldUid),
     {ok, Data} = rabbitmq_stream_s3_api:get(OldKey),
@@ -538,11 +548,7 @@ read_continues_on_a_fragment_replaced_at_its_offset(Config) ->
     {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(first, ReaderCfg),
     ?assertEqual(remote, rabbitmq_stream_s3_log_reader:mode(Reader0)),
     Replaced = Manifest#manifest{
-        entries =
-            <<
-                (?ENTRY(0, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, NewUid))/binary,
-                Rest/binary
-            >>
+        entries = rabbitmq_stream_s3_manifest:entries([Old#entry{uid = NewUid} | Rest])
     },
     ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Replaced, Epoch),
 
@@ -566,9 +572,8 @@ read_stops_at_a_gap_between_fragments(Config) ->
     ?awaitMatch(F when F > 0, osiris_log_shared:first_chunk_id(Shared), 1000),
 
     {Manifest, Epoch} = rabbitmq_stream_s3_manifest_replica:get_manifest_and_epoch(StreamId),
-    <<First:?ENTRY_B/binary, _Second:?ENTRY_B/binary, Third/binary>> =
-        Manifest#manifest.entries,
-    Gapped = Manifest#manifest{entries = <<First/binary, Third/binary>>},
+    [First, _Second | Rest] = rabbitmq_stream_s3_manifest:entry_list(Manifest#manifest.entries),
+    Gapped = Manifest#manifest{entries = rabbitmq_stream_s3_manifest:entries([First | Rest])},
     ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Gapped, Epoch),
 
     {ok, Reader0} = rabbitmq_stream_s3_log_reader:init_offset_reader(0, ReaderCfg),
@@ -1101,16 +1106,14 @@ read_from_replica_node(Config) ->
 manifest_has_group(Config) ->
     StreamId = ?config(stream_id, Config),
     case rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId) of
-        #manifest{entries = Entries} -> entries_have_group(Entries);
-        _ -> false
+        #manifest{entries = Entries} ->
+            lists:any(
+                fun(#entry{kind = Kind}) -> Kind =:= group end,
+                rabbitmq_stream_s3_manifest:entry_list(Entries)
+            );
+        _ ->
+            false
     end.
-
-entries_have_group(?ENTRY(_O, _F, _L, ?MANIFEST_KIND_GROUP, _S, _U, _Rest)) ->
-    true;
-entries_have_group(<<_:?ENTRY_B/binary, Rest/binary>>) ->
-    entries_have_group(Rest);
-entries_have_group(_) ->
-    false.
 
 read_until_local(Reader) ->
     case rabbitmq_stream_s3_log_reader:mode(Reader) of

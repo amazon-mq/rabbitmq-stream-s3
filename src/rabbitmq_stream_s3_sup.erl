@@ -44,7 +44,7 @@ init([]) ->
             )
     end,
     rabbitmq_stream_s3_registry:init(),
-    rabbitmq_stream_s3_manifest:init(),
+    rabbitmq_stream_s3_group_store:init(),
     SupFlags = #{strategy => one_for_one, intensity => 3, period => 5},
     CredentialServer = #{
         id => rabbitmq_stream_s3_api_aws,

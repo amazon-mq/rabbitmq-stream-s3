@@ -20,8 +20,8 @@ jobs:
         rmq-version: ['streams-tiered-storage']
         include:
           - rmq-version: 'streams-tiered-storage'
-            otp-version: 27
-            elixir-version: 1.18
+            otp-version: 29
+            elixir-version: '1.20'
     steps:
       - id: restore-rabbitmq-server-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -62,3 +62,5 @@ jobs:
         run: make -C ${{ github.workspace }}/rabbitmq-server/deps/rabbitmq_stream_s3 dialyze
       - name: xref
         run: make -C ${{ github.workspace }}/rabbitmq-server/deps/rabbitmq_stream_s3 xref
+      - name: check native records
+        run: make -C ${{ github.workspace }}/rabbitmq-server/deps/rabbitmq_stream_s3 check-native-records

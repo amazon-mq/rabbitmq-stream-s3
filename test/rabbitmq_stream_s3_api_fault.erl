@@ -84,7 +84,11 @@ setup() ->
 
 -spec reset() -> ok.
 reset() ->
-    catch ets:delete_all_objects(?TBL),
+    try
+        ets:delete_all_objects(?TBL)
+    catch
+        error:badarg -> ok
+    end,
     ok.
 
 %% Arm a one-shot block: the next call to Op whose key matches KeyPat parks

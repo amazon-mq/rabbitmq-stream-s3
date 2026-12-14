@@ -128,7 +128,7 @@ overview() ->
 %% A reader that dies without unregistering must not wedge the stream: a stale
 %% dead pid is reported as absent and is replaced when a fresh reader registers.
 stale_dead_pid_is_reclaimed_test() ->
-    catch ets:delete(?TABLE),
+    delete_table(),
     init(),
     Name = {<<"s">>, node()},
     Dead = spawn(fun() -> ok end),
@@ -149,7 +149,14 @@ stale_dead_pid_is_reclaimed_test() ->
     ?assertEqual(no, register_name(Name, Other)),
     exit(Live, kill),
     exit(Other, kill),
-    catch ets:delete(?TABLE),
+    delete_table(),
     ok.
+
+delete_table() ->
+    try
+        ets:delete(?TABLE)
+    catch
+        error:badarg -> true
+    end.
 
 -endif.

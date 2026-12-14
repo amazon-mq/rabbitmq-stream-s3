@@ -57,9 +57,9 @@ bytes) pin nothing at all.
 -record(buffer, {
     %% Offset of the first retained byte (the base of the head block), or
     %% the position the next append lands at when the buffer is empty.
-    start_pos :: byte_offset(),
+    start_pos :: rabbitmq_stream_s3:byte_offset(),
     %% Offset one past the last retained byte.
-    end_pos :: byte_offset(),
+    end_pos :: rabbitmq_stream_s3:byte_offset(),
     %% Blocks in offset order, split amortized-deque style: `front` is
     %% oldest-first, `rear` is newest-first. The logical sequence is
     %% `front ++ lists:reverse(rear)`.
@@ -85,7 +85,7 @@ bytes) pin nothing at all.
 ]).
 
 -doc "Returns an empty buffer positioned at `Pos`.".
--spec new(byte_offset()) -> buffer().
+-spec new(rabbitmq_stream_s3:byte_offset()) -> buffer().
 new(Pos) when is_integer(Pos) andalso Pos >= 0 ->
     #buffer{start_pos = Pos, end_pos = Pos}.
 
@@ -108,7 +108,7 @@ Every byte at an offset at or past `Pos` is retained. Bytes before `Pos` in
 a block that straddles it are retained too: blocks are dropped whole, so
 `start_pos` advances block-granularly, up to but never past `Pos`.
 """.
--spec drop_before(byte_offset(), buffer()) -> buffer().
+-spec drop_before(rabbitmq_stream_s3:byte_offset(), buffer()) -> buffer().
 drop_before(Pos, #buffer{start_pos = StartPos} = Buffer) when Pos =< StartPos ->
     Buffer;
 drop_before(Pos, #buffer{start_pos = StartPos, front = [Block | Front]} = Buffer) when
@@ -128,7 +128,7 @@ bytes are copied so they pin no block; larger reads that fall within one
 block are shared as a sub-binary of that block; reads spanning blocks are
 assembled into a fresh binary.
 """.
--spec read(byte_offset(), non_neg_integer(), buffer()) -> binary().
+-spec read(rabbitmq_stream_s3:byte_offset(), non_neg_integer(), buffer()) -> binary().
 read(Pos, Len, Buffer) ->
     case read_iodata(Pos, Len, Buffer) of
         [Bin] ->
@@ -146,7 +146,7 @@ block or a sub-binary of the block at the range's edge, so the result shares
 (and pins) only the blocks the range overlaps. A read at or below the cutoff is
 copied out and comes back as a single fresh binary.
 """.
--spec read_iodata(byte_offset(), non_neg_integer(), buffer()) -> [binary()].
+-spec read_iodata(rabbitmq_stream_s3:byte_offset(), non_neg_integer(), buffer()) -> [binary()].
 read_iodata(_Pos, 0, _Buffer) ->
     [];
 read_iodata(Pos, Len, #buffer{start_pos = StartPos, end_pos = EndPos} = Buffer) when
@@ -194,12 +194,12 @@ take(Skip, Len, [Block | _Blocks], _Rear) ->
     [binary:part(Block, Skip, Len)].
 
 -doc "Returns the offset of the first retained byte.".
--spec start_pos(buffer()) -> byte_offset().
+-spec start_pos(buffer()) -> rabbitmq_stream_s3:byte_offset().
 start_pos(#buffer{start_pos = StartPos}) ->
     StartPos.
 
 -doc "Returns the offset one past the last retained byte.".
--spec end_pos(buffer()) -> byte_offset().
+-spec end_pos(buffer()) -> rabbitmq_stream_s3:byte_offset().
 end_pos(#buffer{end_pos = EndPos}) ->
     EndPos.
 

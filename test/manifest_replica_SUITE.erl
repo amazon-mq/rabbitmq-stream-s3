@@ -9,6 +9,8 @@
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [manifest, edit]).
+
 -import(rabbitmq_stream_s3_test_helpers, [build_manifest/1]).
 
 all() ->
@@ -254,7 +256,7 @@ apply_edits_without_context_dropped(_Config) ->
         first_last_timestamp = 1100,
         next_offset = 1,
         size = 1000,
-        entries = ?ENTRY(0, 1000, 1100, ?MANIFEST_KIND_FRAGMENT, 1000, 1),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 1000, 1100, fragment, 1000, 1),
         pos = 0,
         len = 0
     },
@@ -273,7 +275,7 @@ register_after_dropped_edits_requests_resync(_Config) ->
         first_last_timestamp = 1100,
         next_offset = 1,
         size = 1000,
-        entries = ?ENTRY(0, 1000, 1100, ?MANIFEST_KIND_FRAGMENT, 1000, 1),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 1000, 1100, fragment, 1000, 1),
         pos = 0,
         len = 0
     },
@@ -379,7 +381,7 @@ apply_append_edit(_Config) ->
     ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Manifest0),
 
     %% Append a new fragment via edit.
-    NewEntry = ?ENTRY(50, 500, 600, ?MANIFEST_KIND_FRAGMENT, 2000, 42),
+    NewEntry = rabbitmq_stream_s3_test_helpers:one_entry(50, 500, 600, fragment, 2000, 42),
     Edit = #edit{
         first_offset = 0,
         first_timestamp = Manifest0#manifest.first_timestamp,
@@ -387,7 +389,7 @@ apply_append_edit(_Config) ->
         next_offset = 51,
         size = 2000,
         entries = NewEntry,
-        pos = byte_size(Manifest0#manifest.entries),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Manifest0#manifest.entries),
         len = 0
     },
     ok = rabbitmq_stream_s3_manifest_replica:apply_edit(StreamId, Edit),
@@ -413,9 +415,8 @@ apply_retention_edit(_Config) ->
         first_last_timestamp = 510,
         next_offset = undefined,
         size = -1000,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     ok = rabbitmq_stream_s3_manifest_replica:apply_edit(StreamId, Edit),
 
@@ -433,7 +434,7 @@ range_updates_on_edit(_Config) ->
     ?assertEqual({100, 101}, rabbitmq_stream_s3_manifest_replica:get_range(StreamId)),
 
     %% Append another fragment.
-    NewEntry = ?ENTRY(200, 2000, 2100, ?MANIFEST_KIND_FRAGMENT, 6000, 99),
+    NewEntry = rabbitmq_stream_s3_test_helpers:one_entry(200, 2000, 2100, fragment, 6000, 99),
     Edit = #edit{
         first_offset = 100,
         first_timestamp = Manifest0#manifest.first_timestamp,
@@ -441,7 +442,7 @@ range_updates_on_edit(_Config) ->
         next_offset = 201,
         size = 6000,
         entries = NewEntry,
-        pos = byte_size(Manifest0#manifest.entries),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Manifest0#manifest.entries),
         len = 0
     },
     ok = rabbitmq_stream_s3_manifest_replica:apply_edit(StreamId, Edit),
@@ -464,8 +465,8 @@ sequenced_edits_applied_in_order(_Config) ->
         first_last_timestamp = Manifest0#manifest.first_last_timestamp,
         next_offset = 51,
         size = 2000,
-        entries = ?ENTRY(50, 500, 600, ?MANIFEST_KIND_FRAGMENT, 2000, 42),
-        pos = byte_size(Manifest0#manifest.entries),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(50, 500, 600, fragment, 2000, 42),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Manifest0#manifest.entries),
         len = 0
     },
     ok = rabbitmq_stream_s3_manifest_replica:apply_edits(StreamId, [Edit1], 1, 1),
@@ -480,8 +481,8 @@ sequenced_edits_applied_in_order(_Config) ->
         first_last_timestamp = Manifest0#manifest.first_last_timestamp,
         next_offset = 101,
         size = 3000,
-        entries = ?ENTRY(100, 1000, 1100, ?MANIFEST_KIND_FRAGMENT, 3000, 43),
-        pos = byte_size(Manifest0#manifest.entries) + ?ENTRY_B,
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(100, 1000, 1100, fragment, 3000, 43),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Manifest0#manifest.entries) + 1,
         len = 0
     },
     ok = rabbitmq_stream_s3_manifest_replica:apply_edits(StreamId, [Edit2], 2, 1),
@@ -512,8 +513,8 @@ gap_triggers_resync(_Config) ->
         first_last_timestamp = Manifest0#manifest.first_last_timestamp,
         next_offset = 51,
         size = 2000,
-        entries = ?ENTRY(50, 500, 600, ?MANIFEST_KIND_FRAGMENT, 2000, 42),
-        pos = byte_size(Manifest0#manifest.entries),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(50, 500, 600, fragment, 2000, 42),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Manifest0#manifest.entries),
         len = 0
     },
     {error, gap} = rabbitmq_stream_s3_manifest_replica:apply_edits(StreamId, [Edit], 2, 1),
@@ -648,8 +649,8 @@ retention_and_append_in_same_broadcast(_Config) ->
         first_last_timestamp = Manifest0#manifest.first_last_timestamp,
         next_offset = 201,
         size = 4000,
-        entries = ?ENTRY(200, 2000, 2100, ?MANIFEST_KIND_FRAGMENT, 4000, 99),
-        pos = byte_size(Manifest0#manifest.entries),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(200, 2000, 2100, fragment, 4000, 99),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Manifest0#manifest.entries),
         len = 0
     },
     RetentionEdit = #edit{
@@ -658,9 +659,8 @@ retention_and_append_in_same_broadcast(_Config) ->
         first_last_timestamp = 510,
         next_offset = undefined,
         size = -1000,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     %% Apply both edits in one sequenced call (append first, then retention).
     ok = rabbitmq_stream_s3_manifest_replica:apply_edits(
@@ -673,7 +673,7 @@ retention_and_append_in_same_broadcast(_Config) ->
     %% Next offset advanced (append added offset 200 entry).
     ?assertEqual(201, M#manifest.next_offset),
     %% 3 entries remain: offsets 50, 100, 200.
-    ?assertEqual(3 * ?ENTRY_B, byte_size(M#manifest.entries)),
+    ?assertEqual(3, rabbitmq_stream_s3_manifest:num_entries(M#manifest.entries)),
     %% Total size: original 6000 + 4000 (append) - 1000 (retention) = 9000.
     ?assertEqual(9000, M#manifest.total_size).
 
@@ -710,13 +710,13 @@ sync_live_manifest_then_broadcast_double_applies(_Config) ->
         first_last_timestamp = Manifest0#manifest.first_last_timestamp,
         next_offset = 51,
         size = 2000,
-        entries = ?ENTRY(50, 500, 600, ?MANIFEST_KIND_FRAGMENT, 2000, 42),
-        pos = byte_size(Manifest0#manifest.entries),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(50, 500, 600, fragment, 2000, 42),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Manifest0#manifest.entries),
         len = 0
     },
     %% The live manifest the buggy writer holds: persisted manifest + Edit.
     LiveManifest = rabbitmq_stream_s3_manifest:apply_edit(Edit, Manifest0),
-    ?assertEqual(2 * ?ENTRY_B, byte_size(LiveManifest#manifest.entries)),
+    ?assertEqual(2, rabbitmq_stream_s3_manifest:num_entries(LiveManifest#manifest.entries)),
     ?assertEqual(3000, LiveManifest#manifest.total_size),
 
     %% Correct (fixed) writer: sync the *persisted* manifest at seq 0, then the
@@ -788,7 +788,7 @@ manifest_reset_requires_resync(_Config) ->
         first_last_timestamp = 1100,
         next_offset = 150,
         size = 3000,
-        entries = ?ENTRY(100, 1000, 1100, ?MANIFEST_KIND_FRAGMENT, 3000, 7),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(100, 1000, 1100, fragment, 3000, 7),
         pos = 0,
         len = 0
     },
@@ -832,7 +832,7 @@ manifest_reset_requires_resync(_Config) ->
     ok = rabbitmq_stream_s3_manifest_replica:apply_edits(Good, [PostResetEdit], 1, 1),
     Converged = rabbitmq_stream_s3_manifest_replica:get_manifest(Good),
     %% Only the post-reset fragment, first_offset advanced to the new floor.
-    ?assertEqual(?ENTRY_B, byte_size(Converged#manifest.entries)),
+    ?assertEqual(1, rabbitmq_stream_s3_manifest:num_entries(Converged#manifest.entries)),
     ?assertEqual(100, Converged#manifest.first_offset),
     ?assertEqual(150, Converged#manifest.next_offset),
     ?assertEqual(3000, Converged#manifest.total_size),
@@ -913,7 +913,9 @@ append_edit(Manifest, Offset, Ts, NextOffset, Size, Uid) ->
         first_last_timestamp = Manifest#manifest.first_last_timestamp,
         next_offset = NextOffset,
         size = Size,
-        entries = ?ENTRY(Offset, Ts, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid),
-        pos = byte_size(Manifest#manifest.entries),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(
+            Offset, Ts, LastTs, fragment, Size, Uid
+        ),
+        pos = rabbitmq_stream_s3_manifest:num_entries(Manifest#manifest.entries),
         len = 0
     }.

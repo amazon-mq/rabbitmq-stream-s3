@@ -25,6 +25,10 @@ synchronous feedback is generated.
 -include("include/rabbitmq_stream_s3.hrl").
 -include("include/logging.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref]).
+-import_record(rabbitmq_stream_s3_log_reader, [remote_location]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
+
 -behaviour(gen_server).
 
 -record(cfg, {
@@ -131,7 +135,7 @@ synchronous feedback is generated.
 
 %% A read request from the log reader.
 -record(read, {
-    offset :: byte_offset(),
+    offset :: rabbitmq_stream_s3:byte_offset(),
     bytes :: pos_integer(),
     hint :: hint()
 }).
@@ -145,10 +149,10 @@ synchronous feedback is generated.
     from :: gen_server:from() | undefined,
     %% The pending read's hint and position. A `chunk_boundary' read returns a
     %% chunk header.
-    hint :: {hint(), byte_offset()} | undefined,
+    hint :: {hint(), rabbitmq_stream_s3:byte_offset()} | undefined,
     %% The epoch and ID of the last chunk whose header this reader served. A
     %% refreshed manifest is only followed if this chunk is on its timeline.
-    last :: {osiris:epoch(), osiris:offset()} | undefined,
+    last :: {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()} | undefined,
     %% Timer that fires deadline_expired if the pending read is not served in time.
     deadline_timer :: reference() | undefined,
     %% Token tagging the current deadline timer's message. cancel_timer cannot
@@ -163,7 +167,7 @@ synchronous feedback is generated.
     requests = #{} :: #{
         rabbitmq_stream_s3_api:async_req() => {
             rabbitmq_stream_s3_remote_reader_core:request_id(),
-            osiris:offset(),
+            rabbitmq_stream_s3:offset(),
             rabbitmq_stream_s3_api:async_state()
         }
     },
@@ -1010,7 +1014,7 @@ look_ahead_iterator(StreamId, Iterator) ->
 %% needed to: the core arms the pool clock and asks again, which is both cheaper
 %% than waiting here and quicker to notice that the pool has freed up.
 look_ahead_group_fun(StreamId) ->
-    rabbitmq_stream_s3_manifest:get_group_fun(StreamId, #{
+    rabbitmq_stream_s3_group_store:get_group_fun(StreamId, #{
         timeout => ?LOOK_AHEAD_GROUP_TIMEOUT_MS, retries => 0
     }).
 
@@ -1125,7 +1129,9 @@ pool_busy_short_circuits_the_rest_of_a_batch_test() ->
     Manifest = #manifest{
         first_offset = 0,
         next_offset = 1,
-        entries = ?ENTRY(0, 0, 0, ?MANIFEST_KIND_FRAGMENT, 100_000, 1)
+        entries = rabbitmq_stream_s3_manifest:entries([
+            #entry{offset = 0, first_timestamp = 0, last_timestamp = 0, size = 100_000, uid = 1}
+        ])
     },
     Iterator = rabbitmq_stream_s3_fragment_iterator:init(
         Manifest, 0, fun(_) -> {error, not_found} end
@@ -1232,11 +1238,13 @@ call_timeout_exceeds_the_deadline_at_every_size_test() ->
 %% land on G, not skip it (issue #397). A 404'd fragment that the manifest still
 %% lists is reported missing rather than skipped.
 refresh_reads_a_new_fragment_at_the_404_offset_test() ->
-    Entry = fun(Offset, Uid) -> ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_FRAGMENT, 100, Uid) end,
+    Entry = fun(Offset, Uid) ->
+        #entry{offset = Offset, first_timestamp = 0, last_timestamp = 0, size = 100, uid = Uid}
+    end,
     Manifest = #manifest{
         first_offset = 0,
         next_offset = 300,
-        entries = <<(Entry(0, 1))/binary, (Entry(100, 3))/binary, (Entry(200, 4))/binary>>
+        entries = rabbitmq_stream_s3_manifest:entries([Entry(0, 1), Entry(100, 3), Entry(200, 4)])
     },
     First = fun(NotFound) ->
         {ok, #fragment_ref{offset = O, uid = U}, _} =

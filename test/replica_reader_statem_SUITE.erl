@@ -169,7 +169,11 @@ init_per_testcase(_TestCase, Config) ->
 
 end_per_testcase(_TestCase, Config) ->
     application:set_env(rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fs),
-    catch rabbitmq_stream_s3_api_fault:reset(),
+    try
+        rabbitmq_stream_s3_api_fault:reset()
+    catch
+        _:_ -> ok
+    end,
     Config.
 
 %% ------------------------------------------------------------------
@@ -246,12 +250,28 @@ start_fresh_writer(StreamId) ->
 %% (see moduledoc "Iteration cost and sizing").
 cleanup(StreamId, Writer) ->
     Cfg = writer_cfg(StreamId),
-    catch osiris_writer:stop(Cfg),
+    try
+        osiris_writer:stop(Cfg)
+    catch
+        _:_ -> ok
+    end,
     _ = rabbitmq_stream_s3_lister:delete_stream(StreamId),
-    catch osiris_log:delete_directory(Cfg),
-    catch rabbitmq_stream_s3_manifest_replica:forget(StreamId),
-    catch rabbitmq_stream_s3_api_fault:reset(),
-    catch exit(Writer, kill),
+    try
+        osiris_log:delete_directory(Cfg)
+    catch
+        _:_ -> ok
+    end,
+    try
+        rabbitmq_stream_s3_manifest_replica:forget(StreamId)
+    catch
+        _:_ -> ok
+    end,
+    try
+        rabbitmq_stream_s3_api_fault:reset()
+    catch
+        _:_ -> ok
+    end,
+    exit(Writer, kill),
     ok.
 
 %% ------------------------------------------------------------------
@@ -520,7 +540,11 @@ await_offset_safe(Offset, Remaining) ->
     %% force_fragment_cut - exactly what that call exists for. A no-op
     %% ({error, empty_assembly} or {error, no_assembly}) is expected and
     %% harmless once there is nothing left to flush.
-    _ = catch ?READER:force_fragment_cut(stream_id()),
+    try
+        _ = ?READER:force_fragment_cut(stream_id())
+    catch
+        _:_ -> ok
+    end,
     try
         ok = ?HELPERS:await_offset(stream_id(), Offset, 200),
         ok

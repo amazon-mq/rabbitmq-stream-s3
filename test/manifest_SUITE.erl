@@ -9,6 +9,10 @@
 -include_lib("stdlib/include/assert.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, root_meta, manifest, edit]).
+
 %% Each test fragment covers 100 offsets and is 100 bytes of segment data.
 -define(SZ, 100).
 
@@ -27,7 +31,6 @@ all() ->
         apply_edit_truncates_from_front,
         apply_edit_rejects_stale_append,
         apply_edit_rejects_gap_append,
-        apply_edit_rejects_unaligned_pos,
         apply_edit_rejects_out_of_bounds_replace,
         apply_edit_rejects_nonzero_pos_truncate,
         apply_edit_rejects_negative_total_size,
@@ -62,7 +65,7 @@ partial_group_consumption_basic(_Config) ->
     ?assertEqual(200, M1#manifest.total_size),
     ?assertEqual(200, M1#manifest.first_offset),
     %% The group entry stays in the root (partial consumption).
-    ?assertEqual(?ENTRY_B, byte_size(M1#manifest.entries)).
+    ?assertEqual(1, rabbitmq_stream_s3_manifest:num_entries(M1#manifest.entries)).
 
 %% Regression for the primary finding: a second retention cycle against a
 %% partially-consumed group must not re-process the already-removed prefix.
@@ -107,7 +110,7 @@ partial_then_full_consumption_removes_group(_Config) ->
     %% Cycle 2: a tiny cap consumes the remaining survivors F3, F4 entirely.
     {Refs2, M2} = run_cycle(M1, [{max_bytes, 50}], 6000, GetGroup),
     %% The group entry is gone from the root and total_size reaches zero.
-    ?assertEqual(<<>>, M2#manifest.entries),
+    ?assert(rabbitmq_stream_s3_manifest:is_empty(M2)),
     ?assertEqual(0, M2#manifest.total_size),
     %% Only the survivors and the group object are deleted; F1/F2 are not
     %% re-deleted.
@@ -130,7 +133,7 @@ kilo_group_max_age_partial(_Config) ->
     ?assertEqual(300, M1#manifest.first_offset),
     ?assertEqual(2 * ?SZ, M1#manifest.total_size),
     %% The kilo-group entry survives, so the two root entries remain.
-    ?assertEqual(2 * ?ENTRY_B, byte_size(M1#manifest.entries)).
+    ?assertEqual(2, rabbitmq_stream_s3_manifest:num_entries(M1#manifest.entries)).
 
 %% max_bytes across a kilo-group: the size to remove is computed by descending
 %% to leaves (group entries carry no size).
@@ -151,7 +154,7 @@ kilo_group_full_consumption(_Config) ->
     ?assertEqual([0, 100, 200, 300, 400], fragment_offsets(Refs)),
     %% The kilo-group object and both inner group objects are deleted.
     ?assertEqual(3, length(group_refs(Refs))),
-    ?assertEqual(<<>>, M1#manifest.entries),
+    ?assert(rabbitmq_stream_s3_manifest:is_empty(M1)),
     ?assertEqual(0, M1#manifest.total_size),
     ?assertEqual(M0#manifest.next_offset, M1#manifest.first_offset).
 
@@ -191,9 +194,9 @@ multi_tier_idempotent(_Config) ->
 
 apply_edit_appends_in_order(_Config) ->
     M0 = mk_manifest([0], 100),
-    Edit = append_edit(1, 100, byte_size(M0#manifest.entries)),
+    Edit = append_edit(1, 100, rabbitmq_stream_s3_manifest:num_entries(M0#manifest.entries)),
     M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
-    ?assertEqual(2 * ?ENTRY_B, byte_size(M1#manifest.entries)),
+    ?assertEqual(2, rabbitmq_stream_s3_manifest:num_entries(M1#manifest.entries)),
     ?assertEqual(200, M1#manifest.total_size),
     ?assertEqual(2, M1#manifest.next_offset).
 
@@ -205,31 +208,25 @@ apply_edit_truncates_from_front(_Config) ->
         first_last_timestamp = 11,
         next_offset = undefined,
         size = -100,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
-    ?assertEqual(?ENTRY_B, byte_size(M1#manifest.entries)),
+    ?assertEqual(1, rabbitmq_stream_s3_manifest:num_entries(M1#manifest.entries)),
     ?assertEqual(100, M1#manifest.total_size).
 
 %% The double-apply shape: an append whose Pos is short of the array end
 %% because this replica already applied it. Must be rejected, not spliced in.
 apply_edit_rejects_stale_append(_Config) ->
     M0 = mk_manifest([0, 1], 200),
-    Stale = append_edit(2, 100, ?ENTRY_B),
+    Stale = append_edit(2, 100, 1),
     ?assertError(_, rabbitmq_stream_s3_manifest:apply_edit(Stale, M0)).
 
 %% An append whose Pos is past the array end (this replica missed edits).
 apply_edit_rejects_gap_append(_Config) ->
     M0 = mk_manifest([0], 100),
-    Ahead = append_edit(1, 100, 3 * ?ENTRY_B),
+    Ahead = append_edit(1, 100, 3),
     ?assertError(_, rabbitmq_stream_s3_manifest:apply_edit(Ahead, M0)).
-
-apply_edit_rejects_unaligned_pos(_Config) ->
-    M0 = mk_manifest([0], 100),
-    Edit = (append_edit(1, 100, 0))#edit{pos = 1},
-    ?assertError(_, rabbitmq_stream_s3_manifest:apply_edit(Edit, M0)).
 
 apply_edit_rejects_out_of_bounds_replace(_Config) ->
     M0 = mk_manifest([0], 100),
@@ -241,7 +238,7 @@ apply_edit_rejects_out_of_bounds_replace(_Config) ->
         size = 0,
         entries = frag_entry(9),
         pos = 0,
-        len = 2 * ?ENTRY_B
+        len = 2
     },
     ?assertError(_, rabbitmq_stream_s3_manifest:apply_edit(Edit, M0)).
 
@@ -253,9 +250,8 @@ apply_edit_rejects_nonzero_pos_truncate(_Config) ->
         first_last_timestamp = 1,
         next_offset = undefined,
         size = -100,
-        entries = <<>>,
-        pos = ?ENTRY_B,
-        len = ?ENTRY_B
+        pos = 1,
+        len = 1
     },
     ?assertError(_, rabbitmq_stream_s3_manifest:apply_edit(Edit, M0)).
 
@@ -267,9 +263,8 @@ apply_edit_rejects_negative_total_size(_Config) ->
         first_last_timestamp = 11,
         next_offset = undefined,
         size = -100,
-        entries = <<>>,
         pos = 0,
-        len = ?ENTRY_B
+        len = 1
     },
     ?assertError(_, rabbitmq_stream_s3_manifest:apply_edit(Edit, M0)).
 
@@ -297,7 +292,9 @@ root_round_trips_meta_and_history(_Config) ->
     Bin = rabbitmq_stream_s3_manifest:serialize_root(M, Meta),
     ?assertEqual(M, rabbitmq_stream_s3_manifest:parse_root(Bin)),
     ?assertEqual({ok, Meta, History}, rabbitmq_stream_s3_manifest:parse_root_meta(Bin)),
-    Prefix = binary:part(Bin, 0, ?MANIFEST_HEADER_SIZE + ?ROOT_META_SIZE + ?RESET_ENTRY_B),
+    %% The shared header (49 bytes), the root's metadata (85 bytes) and one
+    %% reset (28 bytes).
+    Prefix = binary:part(Bin, 0, 49 + 85 + 28),
     ?assertEqual({ok, Meta, History}, rabbitmq_stream_s3_manifest:parse_root_meta(Prefix)),
     ?assertEqual(
         incomplete, rabbitmq_stream_s3_manifest:parse_root_meta(binary:part(Prefix, 0, 100))
@@ -329,7 +326,7 @@ edit_carries_history(_Config) ->
 %% no epoch history.
 root_rejects_other_versions(_Config) ->
     V1 =
-        <<?MANIFEST_ROOT_MAGIC, 1:32/unsigned, 0:64, 100:64, 0:64/signed, 1:64/signed, 0:2/unsigned,
+        <<"OSIR", 1:32/unsigned, 0:64, 100:64, 0:64/signed, 1:64/signed, 0:2/unsigned,
             100:70/unsigned, (frag_entry(0))/binary>>,
     ?assertError(
         {unsupported_manifest_root_version, 1}, rabbitmq_stream_s3_manifest:parse_root(V1)
@@ -367,7 +364,7 @@ append_epochs_rejects_regressions(_Config) ->
 
 apply_edit_sets_epochs_on_append(_Config) ->
     M0 = (mk_manifest([0], 100))#manifest{epochs = [{1, 0}]},
-    Edit = (append_edit(1, 100, ?ENTRY_B))#edit{epochs = [{1, 0}, {2, 1}]},
+    Edit = (append_edit(1, 100, 1))#edit{epochs = [{1, 0}, {2, 1}]},
     M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
     ?assertEqual([{1, 0}, {2, 1}], M1#manifest.epochs).
 
@@ -381,9 +378,9 @@ apply_edit_keeps_epochs_without_append(_Config) ->
         first_last_timestamp = 1,
         next_offset = undefined,
         size = 0,
-        entries = ?ENTRY(0, 0, 11, ?MANIFEST_KIND_GROUP, 0, 99),
+        entries = rabbitmq_stream_s3_test_helpers:one_entry(0, 0, 11, group, 0, 99),
         pos = 0,
-        len = 2 * ?ENTRY_B
+        len = 2
     },
     M1 = rabbitmq_stream_s3_manifest:apply_edit(Rebalance, M0),
     ?assertEqual([{1, 0}, {2, 1}], M1#manifest.epochs).
@@ -403,9 +400,8 @@ apply_edit_keeps_epochs_through_retention(_Config) ->
         first_last_timestamp = 2001,
         next_offset = undefined,
         size = -200,
-        entries = <<>>,
         pos = 0,
-        len = 2 * ?ENTRY_B
+        len = 2
     },
     M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
     ?assertEqual([{1, 50}, {2, 150}, {3, 250}, {4, 399}], M1#manifest.epochs).
@@ -418,12 +414,11 @@ apply_edit_keeps_epochs_when_emptied(_Config) ->
         first_last_timestamp = -1,
         next_offset = undefined,
         size = -200,
-        entries = <<>>,
         pos = 0,
-        len = 2 * ?ENTRY_B
+        len = 2
     },
     M1 = rabbitmq_stream_s3_manifest:apply_edit(Edit, M0),
-    ?assertEqual(<<>>, M1#manifest.entries),
+    ?assert(rabbitmq_stream_s3_manifest:is_empty(M1)),
     ?assertEqual([{1, 0}, {2, 1}], M1#manifest.epochs).
 
 well_formed_checks_epochs(_Config) ->
@@ -469,16 +464,23 @@ well_formed_checks_epochs(_Config) ->
 %% Helpers
 %% ------------------------------------------------------------------
 
-%% A fragment entry (?ENTRY_B bytes) at the given offset, 100 bytes of data.
-frag_entry(Offset) ->
+%% A fragment entry at the given offset, 100 bytes of data.
+frag(Offset) ->
     FirstTs = Offset * 10,
-    LastTs = FirstTs + 1,
-    Uid = Offset + 1,
-    ?ENTRY(Offset, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, 100, Uid).
+    #entry{
+        offset = Offset,
+        first_timestamp = FirstTs,
+        last_timestamp = FirstTs + 1,
+        size = 100,
+        uid = Offset + 1
+    }.
+
+frag_entry(Offset) ->
+    rabbitmq_stream_s3_manifest:entries([frag(Offset)]).
 
 %% A flat manifest of fragment entries at the given offsets.
 mk_manifest(Offsets, TotalSize) ->
-    Entries = iolist_to_binary([frag_entry(O) || O <- Offsets]),
+    Entries = rabbitmq_stream_s3_manifest:entries([frag(O) || O <- Offsets]),
     #manifest{
         first_offset = hd(Offsets),
         first_timestamp = hd(Offsets) * 10,

@@ -8,21 +8,232 @@ Functions for working with the _manifest_ data structure.
 The manifest is a tree structure represented by objects in the remote tier
 which tracks metadata about a stream: total size, oldest data, and pointers to
 fragments (via tree-branch-like "group" objects, for large enough streams).
+
+This module does no I/O. Functions that need group objects take a function
+that fetches them, which `rabbitmq_stream_s3_group_store` provides.
 """.
 
 -include_lib("stdlib/include/assert.hrl").
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-export_record([entry, root_meta, manifest, edit]).
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+
+%% The root and every group object start with the same header:
+%% * magic (4)
+%% * version (4)
+%% * first offset (8)
+%% * next offset (8)
+%% * first timestamp (8)
+%% * first last timestamp (8)
+%% * size (9)
+%% = 49 bytes
+-define(HEADER_SIZE, 49).
+
+-define(ROOT_VERSION, 2).
+-define(ROOT_MAGIC, "OSIR").
+-define(GROUP_VERSION, 1).
+-define(GROUP_MAGIC, "OSIG").
+-define(KILO_GROUP_VERSION, 1).
+-define(KILO_GROUP_MAGIC, "OSIK").
+-define(MEGA_GROUP_VERSION, 1).
+-define(MEGA_GROUP_MAGIC, "OSIM").
+
+%% The root has the shared header, then the root's own metadata and history,
+%% then the epoch history, then the entries. See `serialize_root/2'.
+-define(ROOT_FLAG_PARENT, 1).
+-define(ROOT_FLAG_RESET, 2).
+-define(ROOT_FLAG_HISTORY, 4).
+
+%% The fixed part of the root's metadata after the shared header:
+%% * committed at (8), revision (8), flags (1), first entry (8)
+%% * parent revision (8), parent epoch (8), parent uid (4)
+%% * history first (8)
+%% * oldest revision (8), oldest epoch (8), oldest uid (4), oldest first (8)
+%% * number of resets (4)
+%% = 85 bytes
+-define(ROOT_META_SIZE, 85).
+
+%% A reset in the root's history: first entry (8), revision (8), epoch (8),
+%% uid (4).
+-define(RESET_ENTRY_B, 28).
+
+%% An entry of the root's epoch history: the last chunk ID the manifest holds
+%% in an epoch.
+-define(EPOCH_ENTRY_B, 16).
+
+%% The kind of an entry, as stored. The kind is also the height in the tree.
+-define(KIND_FRAGMENT, 0).
+-define(KIND_GROUP, 1).
+-define(KIND_KILO_GROUP, 2).
+-define(KIND_MEGA_GROUP, 3).
+
+%% Entries in the root and in groups share one 34-byte layout, so that an
+%% entries array stays compact with thousands of fragments. For a group the
+%% size is zero and the UID identifies the group object. For a fragment the
+%% size is the segment data size and the UID identifies the fragment object.
+-define(ENTRY_B, 34).
+-define(ENTRY(Offset, FirstTs, LastTs, Kind, Size, Uid, Rest), <<
+    Offset:64/unsigned,
+    FirstTs:64/signed,
+    LastTs:64/signed,
+    Kind:8/unsigned,
+    %% 40 bits can describe segment data of up to 1 TiB.
+    Size:40/unsigned,
+    %% 32 bits of entropy. See the uid() type.
+    Uid:32/unsigned,
+    Rest/binary
+>>).
+-define(ENTRY(Offset, FirstTs, LastTs, Kind, Size, Uid), <<
+    Offset:64/unsigned,
+    FirstTs:64/signed,
+    LastTs:64/signed,
+    Kind:8/unsigned,
+    Size:40/unsigned,
+    Uid:32/unsigned
+>>).
+
+%% An entry of a manifest's entries array: a fragment, or a group of entries
+%% that has been rebalanced out of the level above it.
+-record #entry{
+    %% The first offset of the fragment or group.
+    offset :: rabbitmq_stream_s3:offset(),
+    first_timestamp :: osiris:timestamp(),
+    last_timestamp :: osiris:timestamp(),
+    kind = fragment :: rabbitmq_stream_s3:kind(),
+    %% The segment data size of a fragment. Zero for a group.
+    size = 0 :: non_neg_integer(),
+    uid :: rabbitmq_stream_s3:uid()
+}.
+
+%% The metadata a root object records about itself, alongside the manifest.
+-record #root_meta{
+    %% The Khepri revision the root was committed at.
+    revision = 0 :: non_neg_integer(),
+    %% The system time of the commit, in milliseconds.
+    committed_at = 0 :: integer(),
+    %% The committed root this root replaced, if any.
+    parent = undefined :: #manifest_ref{} | undefined,
+    %% Whether a reset installed this root.
+    reset = false :: boolean(),
+    %% The offset of the root's first entry. See
+    %% `rabbitmq_stream_s3_history:first_entry/1'.
+    first_entry = 0 :: rabbitmq_stream_s3:offset()
+}.
+
+%% This is the root of the manifest. A newly created, empty manifest can be
+%% identified by checking `#manifest.next_offset =:= 0'. Checking
+%% `#manifest.total_size =:= 0' or `#manifest.entries =:= <<>>' is not
+%% sufficient since the remote tier can become empty from retention.
+%% (TODO: is that actually true?)
+%%
+%% This record also contains the optimistic concurrency information necessary
+%% for the stream, i.e. `revision'.
+-record #manifest{
+    %% The offset of the first chunk in the first fragment in the remote
+    %% tier. Used to set the first_offset counter.
+    first_offset = 0 :: rabbitmq_stream_s3:offset(),
+    %% The timestamp of the first chunk in the first fragment in the
+    %% remote tier. Used to set the first_timestamp counter.
+    first_timestamp = -1 :: osiris:timestamp(),
+    %% The timestamp of the last chunk in the first fragment in the remote
+    %% tier. Used by max-age retention.
+    first_last_timestamp = -1 :: osiris:timestamp(),
+    %% The next offset which must be uploaded to the remote tier to ensure
+    %% that the log has been uploaded without any holes. This corresponds to
+    %% `#fragment.next_offset' for the last fragment which has been uploaded
+    %% to the remote tier.
+    next_offset = 0 :: rabbitmq_stream_s3:offset(),
+    %% Total size of segment data in the remote tier. This does not count
+    %% headers or index data. This is the summed `#fragment.size` of
+    %% all fragments in the remote tier.
+    total_size = 0 :: non_neg_integer(),
+    %% The last chunk ID of each epoch of the manifest's chunks, oldest epoch
+    %% first, in the shape of `osiris_log:last_epoch_chunk_ids/2'. Retention
+    %% does not prune it: entries below `first_offset' describe chunks that
+    %% retention has removed, which lets a reader that read them check its
+    %% position against the timeline.
+    epochs = [] :: rabbitmq_stream_s3_manifest:epochs(),
+    %% The revision the manifest was last fetched or uploaded at.
+    %% This is used for an optimistic concurrency control.
+    revision = 0 :: rabbitmq_stream_s3_db:revision(),
+    %% The committed root the manifest was last fetched or uploaded as, or
+    %% `undefined' before the first commit. A commit records it as its parent.
+    ref = undefined :: #manifest_ref{} | undefined,
+    %% The history of the kept roots, or `undefined' when old roots are not
+    %% kept.
+    history = undefined :: #manifest_history{} | undefined,
+    %% The entries of the root, sorted by offset.
+    entries = <<>> :: entries()
+}.
+
+%% An edit to the manifest entries array. This type generically covers
+%% insertions, deletions and replacements. Edits are passed from the writer
+%% to replica servers to express changes to the manifest.
+%% `pos' and `len' count entries.
+%% * New fragments applied: pos points to the end of the array, len is zero and
+%%   the entries are appended.
+%% * Rebalancing: the section at pos with length len is replaced with the new
+%%   entries sub-array.
+%% * Retention: entries is empty and the section at pos with length len is
+%%   deleted. Pos is always zero.
+-record #edit{
+    first_offset :: rabbitmq_stream_s3:offset(),
+    first_timestamp :: osiris:timestamp(),
+    first_last_timestamp :: osiris:timestamp(),
+    next_offset :: rabbitmq_stream_s3:offset() | undefined,
+    %% The epoch history after the edit, or `undefined' to keep the
+    %% manifest's. Only appends set it.
+    epochs = undefined :: rabbitmq_stream_s3_manifest:epochs() | undefined,
+    %% The history of the kept roots after the edit, or `keep' to keep the
+    %% manifest's. Commits and the root reaper set it.
+    history = keep :: keep | #manifest_history{} | undefined,
+    %% The difference in total segment size. Adds or removes from
+    %% #manifest.total_size depending on the operation.
+    size = 0 :: integer(),
+    entries = <<>> :: entries(),
+    pos = 0 :: non_neg_integer(),
+    len = 0 :: non_neg_integer()
+}.
+
 -type t() :: #manifest{}.
 -type edit() :: #edit{}.
 -type get_group_fun() :: rabbitmq_stream_s3_fragment_iterator:get_group_fun().
--type epochs() :: [{osiris:epoch(), osiris:offset()}].
+-type epochs() :: [{rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}].
 
--export_type([t/0, edit/0, epochs/0]).
+-doc """
+The entries of the root or of a group, sorted by offset ascending.
+
+Use the functions of this module to build and read them.
+""".
+-opaque entries() :: <<_:_*(?ENTRY_B * 8)>>.
+
+-doc "A zero-based position in an entries array.".
+-type index() :: non_neg_integer().
+
+-export_type([t/0, edit/0, epochs/0, entries/0, index/0]).
 
 -export([
-    init/0,
+    entries/1,
+    entry_list/1,
+    num_entries/1,
+    entry_at/2,
+    first_entry/1,
+    last_entry/1,
+    start_index/2,
+    is_empty/1,
+    entry_ref/1,
+    find_fragment/3,
+    serialize_group/2,
+    parse_group/1,
+    append_edit/4,
+    rebalance_candidate/2,
+    rebalance_edit/3
+]).
+
+-export([
     new_edit/1,
     apply_edit/2,
     append_epochs/2,
@@ -33,25 +244,9 @@ fragments (via tree-branch-like "group" objects, for large enough streams).
     is_well_formed/1,
     assert_well_formed/1,
     check_progress/2,
-    get_group_fun/1,
-    get_group_fun/2,
-    get_cached_group_fun/1,
-    clear_group_cache/2,
-    evict_group_cache/1,
     evaluate_remote_retention/3,
     evaluate_remote_retention/4
 ]).
-
-%% Public ETS table caching the first group object per stream. Keyed by
-%% stream_id(), value is {#group_ref{}, entries()}. Avoids re-downloading
-%% the same immutable group object on every retention evaluation cycle.
--define(FIRST_GROUPS, rabbitmq_stream_s3_manifest_first_groups).
-
-%% What a group fetch costs a caller that is prepared to wait for it. The
-%% timeout is per attempt and is spent in the pool checkout when the pool is
-%% saturated, so the worst case is the two multiplied plus the sleeps between.
--define(GROUP_FETCH_TIMEOUT_MS, 5_000).
--define(GROUP_FETCH_RETRIES, 2).
 
 -doc """
 Whether a manifest that a persist commits keeps the range of the one it
@@ -76,12 +271,6 @@ check_progress(
             revision => Revision, old => {OldFirst, OldNext}, new => {NewFirst, NewNext}
         }}}.
 
--doc "Create the first-group cache ETS table.".
--spec init() -> ok.
-init() ->
-    _ = ets:new(?FIRST_GROUPS, [named_table, public, set, {read_concurrency, true}]),
-    ok.
-
 %% ---------------------------------------------------------------------------
 
 -doc "Creates a new blank edit from the current manifest metadata".
@@ -98,6 +287,262 @@ new_edit(#manifest{
         first_last_timestamp = FirstLastTs,
         next_offset = NextOffset
     }.
+
+%% ---------------------------------------------------------------------------
+%% Entries
+
+-doc "Build an entries array. The entries must be sorted by offset.".
+-spec entries([#entry{}]) -> entries().
+entries(Entries) when is_list(Entries) ->
+    <<<<(encode_entry(E))/binary>> || E <- Entries>>.
+
+-doc "The entries of an entries array, in order.".
+-spec entry_list(entries()) -> [#entry{}].
+entry_list(Entries) ->
+    [decode_entry(E) || <<E:?ENTRY_B/binary>> <= Entries].
+
+-spec num_entries(entries()) -> non_neg_integer().
+num_entries(Entries) ->
+    rabbitmq_stream_s3_array:len(?ENTRY_B, Entries).
+
+-doc "The entry at a position, or `undefined` past the end.".
+-spec entry_at(index(), entries()) -> #entry{} | undefined.
+entry_at(Index, Entries) ->
+    case rabbitmq_stream_s3_array:try_at(Index, ?ENTRY_B, Entries) of
+        undefined -> undefined;
+        E -> decode_entry(E)
+    end.
+
+-spec first_entry(entries()) -> #entry{} | undefined.
+first_entry(Entries) ->
+    entry_at(0, Entries).
+
+-spec last_entry(entries()) -> #entry{} | undefined.
+last_entry(Entries) ->
+    case rabbitmq_stream_s3_array:last(?ENTRY_B, Entries) of
+        undefined -> undefined;
+        E -> decode_entry(E)
+    end.
+
+-doc """
+The position of the last entry that starts at or below `Offset`, or zero when
+every entry starts above it. This is the entry that holds the offset, if any
+entry does.
+""".
+-spec start_index(entries(), rabbitmq_stream_s3:offset()) -> index().
+start_index(Entries, Offset) ->
+    case partition_point(fun(?ENTRY(O, _, _, _, _, _)) -> Offset >= O end, Entries) of
+        0 -> 0;
+        N -> N - 1
+    end.
+
+-doc """
+Whether a manifest has no entries. This is the case for a new manifest and
+for one that retention has emptied.
+""".
+-spec is_empty(t()) -> boolean().
+is_empty(#manifest{entries = Entries}) ->
+    Entries =:= <<>>.
+
+-doc "The object an entry points to.".
+-spec entry_ref(#entry{}) -> #fragment_ref{} | #group_ref{}.
+entry_ref(#entry{offset = Offset, kind = fragment, size = Size, uid = Uid}) ->
+    #fragment_ref{offset = Offset, uid = Uid, size = Size};
+entry_ref(#entry{offset = Offset, kind = Kind, uid = Uid}) ->
+    #group_ref{offset = Offset, kind = Kind, uid = Uid}.
+
+-doc """
+Find the fragment which contains the requested offset or timestamp.
+
+This searches the entries array in logarithmic time. When the offset or
+timestamp is within a group, the group is fetched with `GetGroup` and searched
+recursively. The entries array must not be empty.
+""".
+-spec find_fragment(
+    entries(),
+    {offset, rabbitmq_stream_s3:offset()} | {timestamp, osiris:timestamp()},
+    get_group_fun()
+) -> {ok, #fragment_ref{}} | {error, {group_fetch_failed, term()}}.
+find_fragment(Entries, Spec, GetGroup) ->
+    Idx =
+        case Spec of
+            {offset, Offset} ->
+                start_index(Entries, Offset);
+            {timestamp, Ts} ->
+                %% Strict, like the chunk-level predicate in
+                %% `rabbitmq_stream_s3_log_reader'. A fragment whose last
+                %% timestamp equals Ts contains the chunk at that timestamp, so
+                %% it must not be skipped. Compare Osiris, which treats a
+                %% segment as too old only when Ts is strictly greater than its
+                %% end timestamp.
+                Idx0 = partition_point(fun(?ENTRY(_, _, LTs, _, _, _)) -> Ts > LTs end, Entries),
+                min(Idx0, num_entries(Entries) - 1)
+        end,
+    case entry_ref(entry_at(Idx, Entries)) of
+        #fragment_ref{} = Ref ->
+            {ok, Ref};
+        #group_ref{} = GroupRef ->
+            %% The group object can be missing (a retention deferred-deletion
+            %% window) or briefly unfetchable (a transient S3 error surviving
+            %% retries). Surface that as an error so that the caller fails the
+            %% read setup cleanly.
+            case GetGroup(GroupRef) of
+                {ok, GroupEntries} ->
+                    find_fragment(GroupEntries, Spec, GetGroup);
+                {error, Reason} ->
+                    {error, {group_fetch_failed, Reason}}
+            end
+    end.
+
+-doc "Serialize a group object holding these entries.".
+-spec serialize_group(rabbitmq_stream_s3:group_kind(), entries()) -> binary().
+serialize_group(Kind, Entries) ->
+    {Magic, Version} = group_magic(Kind),
+    #entry{offset = FirstOffset, first_timestamp = FirstTs} = first_entry(Entries),
+    <<Magic/binary, Version:32/unsigned, FirstOffset:64/unsigned, 0:64/unsigned, FirstTs:64/signed,
+        0:64/signed, 0:2/unsigned, 0:70/unsigned, Entries/binary>>.
+
+-doc "The entries of a group object.".
+-spec parse_group(binary()) -> entries().
+parse_group(<<Magic:4/binary, _:(?HEADER_SIZE - 4)/binary, Entries/binary>>) when
+    Magic =:= <<?GROUP_MAGIC>> orelse
+        Magic =:= <<?KILO_GROUP_MAGIC>> orelse
+        Magic =:= <<?MEGA_GROUP_MAGIC>>
+->
+    0 = byte_size(Entries) rem ?ENTRY_B,
+    Entries.
+
+group_magic(group) -> {<<?GROUP_MAGIC>>, ?GROUP_VERSION};
+group_magic(kilo_group) -> {<<?KILO_GROUP_MAGIC>>, ?KILO_GROUP_VERSION};
+group_magic(mega_group) -> {<<?MEGA_GROUP_MAGIC>>, ?MEGA_GROUP_VERSION}.
+
+-doc """
+An edit that appends a fragment to a manifest, with the epoch history of the
+fragment's chunks. The first fragment of an empty manifest sets the
+manifest's first offset and timestamps.
+""".
+-spec append_edit(t(), #entry{}, rabbitmq_stream_s3:offset(), epochs()) -> edit().
+append_edit(
+    #manifest{epochs = Epochs0, entries = Entries} = Manifest,
+    #entry{kind = fragment, size = Size} = Entry,
+    NextOffset,
+    FragmentEpochs
+) ->
+    Edit = (new_edit(Manifest))#edit{
+        next_offset = NextOffset,
+        epochs = append_epochs(Epochs0, FragmentEpochs),
+        size = Size,
+        entries = encode_entry(Entry),
+        pos = num_entries(Entries),
+        len = 0
+    },
+    case Entries of
+        <<>> ->
+            #entry{offset = FirstOffset, first_timestamp = FirstTs, last_timestamp = LastTs} =
+                Entry,
+            Edit#edit{
+                first_offset = FirstOffset,
+                first_timestamp = FirstTs,
+                first_last_timestamp = LastTs
+            };
+        _ ->
+            Edit
+    end.
+
+-doc """
+The leading entries of the root to factor out into a group: the first run of
+at least `Threshold` entries of one kind, and the kind of the group to create
+for them. Returns `false` when the root needs no rebalancing.
+""".
+-spec rebalance_candidate(t(), pos_integer()) ->
+    {rabbitmq_stream_s3:group_kind(), entries(), Pos :: index(), Len :: pos_integer()} | false.
+rebalance_candidate(#manifest{entries = Entries}, Threshold) ->
+    case leading_run(Entries, 0, Threshold) of
+        false ->
+            false;
+        {Kind, Pos} ->
+            Run = binary:part(Entries, Pos * ?ENTRY_B, Threshold * ?ENTRY_B),
+            {rabbitmq_stream_s3:next_group(decode_kind(Kind)), Run, Pos, Threshold}
+    end.
+
+-doc """
+The edit that replaces the entries of `rebalance_candidate/2` with an entry
+for the group object `Uid` holding them.
+""".
+-spec rebalance_edit(t(), pos_integer(), rabbitmq_stream_s3:uid()) -> edit().
+rebalance_edit(#manifest{} = Manifest, Threshold, Uid) ->
+    {GroupKind, Run, Pos, Len} = rebalance_candidate(Manifest, Threshold),
+    #entry{offset = FirstOffset, first_timestamp = FirstTs} = first_entry(Run),
+    #entry{last_timestamp = LastTs} = last_entry(Run),
+    GroupEntry = #entry{
+        offset = FirstOffset,
+        first_timestamp = FirstTs,
+        last_timestamp = LastTs,
+        kind = GroupKind,
+        uid = Uid
+    },
+    (new_edit(Manifest))#edit{
+        next_offset = undefined,
+        entries = encode_entry(GroupEntry),
+        pos = Pos,
+        len = Len
+    }.
+
+%% The kind and position of the first run of at least `Threshold' entries of
+%% one kind, starting the scan at `Pos'.
+leading_run(Entries, Pos, Threshold) ->
+    case rabbitmq_stream_s3_array:try_at(Pos, ?ENTRY_B, Entries) of
+        undefined ->
+            false;
+        ?ENTRY(_, _, _, Kind, _, _) ->
+            case run_length(Entries, Pos, Kind) of
+                Count when Count >= Threshold -> {Kind, Pos};
+                Count -> leading_run(Entries, Pos + Count, Threshold)
+            end
+    end.
+
+run_length(Entries, Pos, Kind) ->
+    case rabbitmq_stream_s3_array:try_at(Pos, ?ENTRY_B, Entries) of
+        ?ENTRY(_, _, _, Kind, _, _) -> 1 + run_length(Entries, Pos + 1, Kind);
+        _ -> 0
+    end.
+
+partition_point(Predicate, Entries) ->
+    rabbitmq_stream_s3_array:partition_point(Predicate, ?ENTRY_B, Entries).
+
+encode_entry(#entry{
+    offset = Offset,
+    first_timestamp = FirstTs,
+    last_timestamp = LastTs,
+    kind = Kind,
+    size = Size,
+    uid = Uid
+}) ->
+    K = encode_kind(Kind),
+    ?ENTRY(Offset, FirstTs, LastTs, K, Size, Uid).
+
+decode_entry(?ENTRY(Offset, FirstTs, LastTs, Kind, Size, Uid)) ->
+    #entry{
+        offset = Offset,
+        first_timestamp = FirstTs,
+        last_timestamp = LastTs,
+        kind = decode_kind(Kind),
+        size = Size,
+        uid = Uid
+    }.
+
+encode_kind(fragment) -> ?KIND_FRAGMENT;
+encode_kind(group) -> ?KIND_GROUP;
+encode_kind(kilo_group) -> ?KIND_KILO_GROUP;
+encode_kind(mega_group) -> ?KIND_MEGA_GROUP.
+
+decode_kind(?KIND_FRAGMENT) -> fragment;
+decode_kind(?KIND_GROUP) -> group;
+decode_kind(?KIND_KILO_GROUP) -> kilo_group;
+decode_kind(?KIND_MEGA_GROUP) -> mega_group.
+
+%% ---------------------------------------------------------------------------
+%% Roots
 
 -doc #{equiv => serialize_root(Manifest, #root_meta{})}.
 -spec serialize_root(t()) -> binary().
@@ -154,10 +599,10 @@ serialize_root(
                     <<<<F:64/unsigned, (ref_bin(R))/binary>> || {F, R} <- Resets>>/binary
                 >>}
         end,
-    EpochsBin = <<?EPOCH_ENTRY(E, ChId) || {E, ChId} <- Epochs>>,
+    EpochsBin = <<<<E:64/unsigned, ChId:64/unsigned>> || {E, ChId} <- Epochs>>,
     <<
-        ?MANIFEST_ROOT_MAGIC,
-        ?MANIFEST_ROOT_VERSION:32/unsigned,
+        ?ROOT_MAGIC,
+        ?ROOT_VERSION:32/unsigned,
         FirstOffset:64/unsigned,
         NextOffset:64/unsigned,
         FirstTs:64/signed,
@@ -187,7 +632,7 @@ Roots of other versions are not supported. A version 1 root has no epoch
 history, and nothing could show which timeline its chunks are on.
 """.
 -spec parse_root(binary()) -> t().
-parse_root(<<?MANIFEST_ROOT_MAGIC, ?MANIFEST_ROOT_VERSION:32/unsigned, _/binary>> = Data) ->
+parse_root(<<?ROOT_MAGIC, ?ROOT_VERSION:32/unsigned, _/binary>> = Data) ->
     {
         #manifest{} = Manifest,
         _Meta,
@@ -197,7 +642,7 @@ parse_root(<<?MANIFEST_ROOT_MAGIC, ?MANIFEST_ROOT_VERSION:32/unsigned, _/binary>
         epochs = [{E, ChId} || <<E:64/unsigned, ChId:64/unsigned>> <= EpochsBin],
         entries = Entries
     };
-parse_root(<<?MANIFEST_ROOT_MAGIC, Version:32/unsigned, _/binary>>) ->
+parse_root(<<?ROOT_MAGIC, Version:32/unsigned, _/binary>>) ->
     error({unsupported_manifest_root_version, Version}).
 
 -doc """
@@ -206,18 +651,18 @@ metadata and history come before the epoch history and the entries. Returns
 `incomplete` when the prefix ends inside them.
 """.
 -spec parse_root_meta(binary()) -> {ok, #root_meta{}, #manifest_history{} | undefined} | incomplete.
-parse_root_meta(<<?MANIFEST_ROOT_MAGIC, ?MANIFEST_ROOT_VERSION:32/unsigned, _/binary>> = Data) ->
+parse_root_meta(<<?ROOT_MAGIC, ?ROOT_VERSION:32/unsigned, _/binary>> = Data) ->
     try parse_root_header(Data) of
         {#manifest{history = History}, Meta, _Rest} -> {ok, Meta, History}
     catch
         error:function_clause -> incomplete
     end;
-parse_root_meta(<<?MANIFEST_ROOT_MAGIC, Version:32/unsigned, _/binary>>) ->
+parse_root_meta(<<?ROOT_MAGIC, Version:32/unsigned, _/binary>>) ->
     error({unsupported_manifest_root_version, Version}).
 
 parse_root_header(<<
-    ?MANIFEST_ROOT_MAGIC,
-    ?MANIFEST_ROOT_VERSION:32/unsigned,
+    ?ROOT_MAGIC,
+    ?ROOT_VERSION:32/unsigned,
     FirstOffset:64/unsigned,
     NextOffset:64/unsigned,
     FirstTs:64/signed,
@@ -334,7 +779,7 @@ apply_edit(
         entries = Entries0
     } = Manifest0
 ) ->
-    Size0 = byte_size(Entries0),
+    Size0 = num_entries(Entries0),
     %% apply_edit/2 is a trust boundary: on a replica it applies edits that
     %% arrived over the network, and on the writer it applies edits the core
     %% built. The branches below are not self-validating, so a malformed or
@@ -344,9 +789,8 @@ apply_edit(
     %% instead: the replica caller (rabbitmq_stream_s3_manifest_replica)
     %% catches this and forces a full resync rather than serving a corrupt
     %% manifest, and on the writer it surfaces a bug rather than persisting
-    %% corruption. Entries are fixed-size records, so every offset and length
-    %% into the array must be entry-aligned and within bounds.
-    assert_edit_well_formed(Pos, Len, byte_size(EditEntries), Size0),
+    %% corruption. The position and length must be within the array.
+    assert_edit_well_formed(Pos, Len, Size0),
     Entries =
         case {Len, EditEntries} of
             %% Metadata-only edit (e.g. retention adjusting a group's leading
@@ -365,14 +809,14 @@ apply_edit(
             %% no hole punching.
             {_, <<>>} ->
                 ?assertEqual(0, Pos),
-                binary:part(Entries0, Len, Size0 - Len);
+                rabbitmq_stream_s3_array:slice(Len, ?ENTRY_B, Entries0);
             %% Replacement (rebalancing): replace [Pos, Pos + Len) with the new
             %% sub-array.
             {_, _} ->
                 <<
-                    (binary:part(Entries0, 0, Pos))/binary,
+                    (binary:part(Entries0, 0, Pos * ?ENTRY_B))/binary,
                     EditEntries/binary,
-                    (binary:part(Entries0, Pos + Len, Size0 - Pos - Len))/binary
+                    (rabbitmq_stream_s3_array:slice(Pos + Len, ?ENTRY_B, Entries0))/binary
                 >>
         end,
     NextOffset =
@@ -416,18 +860,13 @@ apply_edit(
     assert_well_formed(Manifest),
     Manifest.
 
-%% Structural invariants common to every edit shape: offsets and lengths into
-%% the entries array are non-negative, entry-aligned, and within the array. A
-%% violation means the edit does not match this manifest (a gap, a diverged
-%% replica, or a malformed edit) and is raised so the caller can recover.
--spec assert_edit_well_formed(
-    non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()
-) -> ok.
-assert_edit_well_formed(Pos, Len, EditLen, Size0) ->
+%% Structural invariants common to every edit shape: the position and length
+%% into the entries array are non-negative and within the array. A violation
+%% means the edit does not match this manifest (a gap, a diverged replica, or a
+%% malformed edit) and is raised so the caller can recover.
+-spec assert_edit_well_formed(non_neg_integer(), non_neg_integer(), non_neg_integer()) -> ok.
+assert_edit_well_formed(Pos, Len, Size0) ->
     ?assert(Pos >= 0 andalso Len >= 0),
-    ?assertEqual(0, Pos rem ?ENTRY_B),
-    ?assertEqual(0, Len rem ?ENTRY_B),
-    ?assertEqual(0, EditLen rem ?ENTRY_B),
     ?assert(Pos + Len =< Size0),
     ok.
 
@@ -521,7 +960,7 @@ wf_fold(
         prev := Offset,
         last := Offset,
         sum := Sum + Size,
-        has_group := HasGroup orelse Kind =/= ?MANIFEST_KIND_FRAGMENT,
+        has_group := HasGroup orelse Kind =/= ?KIND_FRAGMENT,
         ordered := Ordered andalso (Prev =:= undefined orelse Offset > Prev)
     }.
 
@@ -549,114 +988,8 @@ wf_summary(#manifest{
         next_offset => N,
         total_size => TS,
         epochs => Epochs,
-        num_entries => byte_size(Entries) div ?ENTRY_B
+        num_entries => num_entries(Entries)
     }.
-
--doc """
-Returns a function that downloads group objects from S3 and returns their
-entries array. Used by the fragment iterator and offset resolution.
-Always downloads fresh from S3.
-""".
--spec get_group_fun(stream_id()) -> rabbitmq_stream_s3_fragment_iterator:get_group_fun().
-get_group_fun(StreamId) ->
-    get_group_fun(StreamId, #{}).
-
--doc """
-`get_group_fun/1` with the cost of a failed fetch under the caller's control.
-
-`timeout` is the per-attempt request timeout, which for a saturated pool is how
-long the checkout waits before reporting `pool_busy`, and `retries` is how many
-further attempts to make. The defaults suit a caller for which the fetch is the
-work: wait, and try again, because there is nothing else to do with the time.
-
-A caller that is probing rather than fetching wants the opposite. The remote
-reader's look-ahead runs inside the reader process with a consumer's read
-deadline going, so a descent that blocks is a reader that is not serving. It
-asks for one short attempt and retries on its own clock instead.
-""".
--spec get_group_fun(stream_id(), #{timeout => timeout(), retries => non_neg_integer()}) ->
-    rabbitmq_stream_s3_fragment_iterator:get_group_fun().
-get_group_fun(StreamId, Opts) when is_map(Opts) ->
-    Timeout = maps:get(timeout, Opts, ?GROUP_FETCH_TIMEOUT_MS),
-    Retries = maps:get(retries, Opts, ?GROUP_FETCH_RETRIES),
-    fun(#group_ref{kind = Kind} = GroupRef) ->
-        fetch_group(StreamId, Kind, GroupRef, Timeout, Retries)
-    end.
-
--doc """
-Like `get_group_fun/1` but caches the first plain group per stream in ETS.
-Retention evaluates the same first group repeatedly, so caching avoids
-redundant S3 round-trips. The cached entry is invalidated when the group
-is deleted.
-""".
--spec get_cached_group_fun(stream_id()) -> rabbitmq_stream_s3_fragment_iterator:get_group_fun().
-get_cached_group_fun(StreamId) ->
-    fun(#group_ref{kind = Kind} = GroupRef) ->
-        case get_group_cached(StreamId, GroupRef) of
-            {ok, _} = Hit ->
-                Hit;
-            miss ->
-                case fetch_group(StreamId, Kind, GroupRef) of
-                    {ok, Entries} = Ok ->
-                        maybe_cache_group(StreamId, GroupRef, Entries),
-                        Ok;
-                    {error, _} = Err ->
-                        Err
-                end
-        end
-    end.
-
-fetch_group(StreamId, Kind, #group_ref{} = GroupRef) ->
-    fetch_group(StreamId, Kind, GroupRef, ?GROUP_FETCH_TIMEOUT_MS, ?GROUP_FETCH_RETRIES).
-
-fetch_group(StreamId, Kind, #group_ref{} = GroupRef, Timeout, Retries) ->
-    Key = rabbitmq_stream_s3:group_key(StreamId, GroupRef),
-    case rabbitmq_stream_s3_api:get(Key, #{timeout => Timeout}) of
-        {ok, Data} ->
-            HeaderSize = group_header_size(Kind),
-            <<_Header:HeaderSize/binary, Entries/binary>> = Data,
-            {ok, Entries};
-        {error, not_found} = Err ->
-            Err;
-        {error, _} = Err when Retries =< 0 ->
-            Err;
-        {error, _} ->
-            timer:sleep(100),
-            fetch_group(StreamId, Kind, GroupRef, Timeout, Retries - 1)
-    end.
-
--doc """
-Clear the cached first group for a stream. Called when retention deletes
-a group object.
-""".
--spec clear_group_cache(stream_id(), #group_ref{}) -> ok.
-clear_group_cache(StreamId, #group_ref{} = GroupRef) ->
-    _ = catch ets:match_delete(?FIRST_GROUPS, {StreamId, {GroupRef, '_'}}),
-    ok.
-
--doc "Remove any cached group for a stream. Called on stream termination.".
--spec evict_group_cache(stream_id()) -> ok.
-evict_group_cache(StreamId) ->
-    _ = catch ets:delete(?FIRST_GROUPS, StreamId),
-    ok.
-
-%% Cache only plain groups (not kilo/mega). The first group is the hot path
-%% for retention and is immutable once written.
-maybe_cache_group(StreamId, #group_ref{kind = ?MANIFEST_KIND_GROUP} = GroupRef, Entries) ->
-    _ = catch ets:insert(?FIRST_GROUPS, {StreamId, {GroupRef, Entries}}),
-    ok;
-maybe_cache_group(_, _, _) ->
-    ok.
-
-get_group_cached(StreamId, #group_ref{kind = ?MANIFEST_KIND_GROUP} = GroupRef) ->
-    try ets:lookup(?FIRST_GROUPS, StreamId) of
-        [{_, {GroupRef, Entries}}] -> {ok, Entries};
-        _ -> miss
-    catch
-        error:badarg -> miss
-    end;
-get_group_cached(_, _) ->
-    miss.
 
 -doc """
 Evaluate remote tier retention against the manifest.
@@ -720,7 +1053,7 @@ remove_for_max_bytes(<<>>, _TotalSize, _MaxBytes, N) ->
 remove_for_max_bytes(Entries, TotalSize, MaxBytes, N) ->
     <<_Offset:64, _FirstTs:64, _LastTs:64, Kind:8, Size:40, _Uid:32, Rest/binary>> = Entries,
     case Kind of
-        ?MANIFEST_KIND_FRAGMENT ->
+        ?KIND_FRAGMENT ->
             remove_for_max_bytes(Rest, TotalSize - Size, MaxBytes, N + 1);
         _ ->
             %% Hit a group entry. Stop here (group retention handles it).
@@ -733,18 +1066,14 @@ remove_for_max_age(Entries, Cutoff, N) ->
     <<_Offset:64, _FirstTs:64/signed, LastTs:64/signed, Kind:8, _Size:40, _Uid:32, Rest/binary>> =
         Entries,
     case Kind of
-        ?MANIFEST_KIND_FRAGMENT when LastTs < Cutoff ->
+        ?KIND_FRAGMENT when LastTs < Cutoff ->
             remove_for_max_age(Rest, Cutoff, N + 1);
         _ ->
             N
     end.
 
 build_retention_result(#manifest{entries = Entries} = Manifest, NumEntries) ->
-    BytesToRemove = NumEntries * ?ENTRY_B,
-    {Removed, Remaining} = {
-        binary:part(Entries, 0, BytesToRemove),
-        binary:part(Entries, BytesToRemove, byte_size(Entries) - BytesToRemove)
-    },
+    {Removed, Remaining} = split_binary(Entries, NumEntries * ?ENTRY_B),
     %% Collect fragment refs for deletion.
     Refs = collect_fragment_refs(Removed, []),
     %% Compute the size delta.
@@ -765,7 +1094,7 @@ build_retention_result(#manifest{entries = Entries} = Manifest, NumEntries) ->
         size = SizeDelta,
         entries = <<>>,
         pos = 0,
-        len = BytesToRemove
+        len = NumEntries
     },
     {Edit, Refs}.
 
@@ -775,7 +1104,7 @@ maybe_eval_group_retention(_Manifest, _Specs, _Now, undefined) ->
 maybe_eval_group_retention(#manifest{entries = Entries} = Manifest, Specs, Now, GetGroupFun) ->
     case Entries of
         <<_:64, _:64/signed, _:64/signed, Kind:8/unsigned, _:40, _:32, _/binary>> when
-            Kind =/= ?MANIFEST_KIND_FRAGMENT
+            Kind =/= ?KIND_FRAGMENT
         ->
             group_retention_result(Manifest, Specs, Now, GetGroupFun);
         _ ->
@@ -817,7 +1146,7 @@ group_retention_result(
                         size = -Bytes,
                         entries = <<>>,
                         pos = 0,
-                        len = NumWhole * ?ENTRY_B
+                        len = NumWhole
                     },
                     {Edit, Refs}
             end
@@ -889,14 +1218,16 @@ boundary_age(
     Get
 ) ->
     case Kind of
-        ?MANIFEST_KIND_FRAGMENT when Offset >= Lo andalso LTs >= Cutoff ->
+        ?KIND_FRAGMENT when Offset >= Lo andalso LTs >= Cutoff ->
             {Offset, FTs, LTs};
-        ?MANIFEST_KIND_FRAGMENT ->
+        ?KIND_FRAGMENT ->
             boundary_age(Rest, Lo, Cutoff, Get);
         _ when LTs < Cutoff ->
             boundary_age(Rest, Lo, Cutoff, Get);
         _ ->
-            Children = get_children(Get, #group_ref{offset = Offset, kind = Kind, uid = Uid}),
+            Children = get_children(Get, #group_ref{
+                offset = Offset, kind = decode_kind(Kind), uid = Uid
+            }),
             case boundary_age(Children, Lo, Cutoff, Get) of
                 all -> boundary_age(Rest, Lo, Cutoff, Get);
                 Found -> Found
@@ -917,14 +1248,16 @@ boundary_bytes(
     Get
 ) ->
     case Kind of
-        ?MANIFEST_KIND_FRAGMENT when Offset < Lo ->
+        ?KIND_FRAGMENT when Offset < Lo ->
             boundary_bytes(Rest, Lo, ToRemove, Get);
-        ?MANIFEST_KIND_FRAGMENT when ToRemove =< 0 ->
+        ?KIND_FRAGMENT when ToRemove =< 0 ->
             {boundary, Offset, FTs, LTs};
-        ?MANIFEST_KIND_FRAGMENT ->
+        ?KIND_FRAGMENT ->
             boundary_bytes(Rest, Lo, ToRemove - Size, Get);
         _ ->
-            Children = get_children(Get, #group_ref{offset = Offset, kind = Kind, uid = Uid}),
+            Children = get_children(Get, #group_ref{
+                offset = Offset, kind = decode_kind(Kind), uid = Uid
+            }),
             case boundary_bytes(Children, Lo, ToRemove, Get) of
                 {boundary, _, _, _} = B -> B;
                 {all, ToRemove1} -> boundary_bytes(Rest, Lo, ToRemove1, Get)
@@ -951,14 +1284,14 @@ collect_deletions(
             {[], 0, false};
         false ->
             case Kind of
-                ?MANIFEST_KIND_FRAGMENT when Offset >= Lo ->
+                ?KIND_FRAGMENT when Offset >= Lo ->
                     {RRefs, RBytes, RAll} = collect_deletions(Rest, Lo, Hi, Get),
                     Ref = #fragment_ref{offset = Offset, uid = Uid, size = Size},
                     {[Ref | RRefs], Size + RBytes, RAll};
-                ?MANIFEST_KIND_FRAGMENT ->
+                ?KIND_FRAGMENT ->
                     collect_deletions(Rest, Lo, Hi, Get);
                 _ ->
-                    GroupRef = #group_ref{offset = Offset, kind = Kind, uid = Uid},
+                    GroupRef = #group_ref{offset = Offset, kind = decode_kind(Kind), uid = Uid},
                     Children = get_children(Get, GroupRef),
                     {CRefs, CBytes, CAll} = collect_deletions(Children, Lo, Hi, Get),
                     {RRefs, RBytes, RAll} = collect_deletions(Rest, Lo, Hi, Get),
@@ -993,10 +1326,12 @@ count_whole_root(
             N;
         false ->
             case Kind of
-                ?MANIFEST_KIND_FRAGMENT ->
+                ?KIND_FRAGMENT ->
                     count_whole_root(Rest, Hi, Get, N + 1);
                 _ ->
-                    Children = get_children(Get, #group_ref{offset = Offset, kind = Kind, uid = Uid}),
+                    Children = get_children(Get, #group_ref{
+                        offset = Offset, kind = decode_kind(Kind), uid = Uid
+                    }),
                     case has_offset_ge(Children, Hi, Get) of
                         true -> N;
                         false -> count_whole_root(Rest, Hi, Get, N + 1)
@@ -1018,10 +1353,12 @@ has_offset_ge(
             true;
         false ->
             case Kind of
-                ?MANIFEST_KIND_FRAGMENT ->
+                ?KIND_FRAGMENT ->
                     has_offset_ge(Rest, Hi, Get);
                 _ ->
-                    Children = get_children(Get, #group_ref{offset = Offset, kind = Kind, uid = Uid}),
+                    Children = get_children(Get, #group_ref{
+                        offset = Offset, kind = decode_kind(Kind), uid = Uid
+                    }),
                     has_offset_ge(Children, Hi, Get) orelse has_offset_ge(Rest, Hi, Get)
             end
     end.
@@ -1029,14 +1366,10 @@ has_offset_ge(
 collect_fragment_refs(<<>>, Acc) ->
     lists:reverse(Acc);
 collect_fragment_refs(Entries, Acc) ->
-    <<Offset:64/unsigned, _FirstTs:64/signed, _LastTs:64/signed, ?MANIFEST_KIND_FRAGMENT:8/unsigned,
+    <<Offset:64/unsigned, _FirstTs:64/signed, _LastTs:64/signed, ?KIND_FRAGMENT:8/unsigned,
         Size:40/unsigned, Uid:32/unsigned, Rest/binary>> = Entries,
     Ref = #fragment_ref{offset = Offset, uid = Uid, size = Size},
     collect_fragment_refs(Rest, [Ref | Acc]).
-
-group_header_size(?MANIFEST_KIND_GROUP) -> ?MANIFEST_HEADER_SIZE;
-group_header_size(?MANIFEST_KIND_KILO_GROUP) -> ?MANIFEST_HEADER_SIZE;
-group_header_size(?MANIFEST_KIND_MEGA_GROUP) -> ?MANIFEST_HEADER_SIZE.
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
@@ -1045,12 +1378,12 @@ frag(O, Sz) ->
     FTs = O * 10,
     LTs = FTs + 9,
     Uid = O + 1,
-    ?ENTRY(O, FTs, LTs, ?MANIFEST_KIND_FRAGMENT, Sz, Uid).
+    ?ENTRY(O, FTs, LTs, ?KIND_FRAGMENT, Sz, Uid).
 grp(O, Sz) ->
     FTs = O * 10,
     LTs = FTs + 9,
     Uid = O + 1,
-    ?ENTRY(O, FTs, LTs, ?MANIFEST_KIND_GROUP, Sz, Uid).
+    ?ENTRY(O, FTs, LTs, ?KIND_GROUP, Sz, Uid).
 
 %% An empty manifest is well-formed iff first_offset == next_offset.
 is_well_formed_empty_test() ->
@@ -1131,5 +1464,189 @@ check_progress_test() ->
         {error, {manifest_regression, #{new := {50, 500}}}},
         check_progress(Old, Old#manifest{first_offset = 50})
     ).
+
+find_fragment_test() ->
+    Ts = erlang:system_time(millisecond),
+    Size = 200,
+    Fragment = fun(N) ->
+        #entry{
+            offset = N * 20,
+            first_timestamp = Ts - 2000 + N * 20,
+            last_timestamp = Ts - 2000 + (N + 1) * 20,
+            size = Size,
+            uid = N
+        }
+    end,
+    FragmentEntries = entries([Fragment(N) || N <- lists:seq(0, 100)]),
+    %% Factor out those fragments into a group.
+    GroupUid = rabbitmq_stream_s3:uid(),
+    Group = #entry{
+        offset = 0, first_timestamp = Ts - 2000, last_timestamp = Ts, kind = group, uid = GroupUid
+    },
+    Entries = entries([Group | [Fragment(N) || N <- lists:seq(101, 150)]]),
+    GetGroup = fun(#group_ref{uid = Uid, kind = Kind, offset = Offset}) ->
+        ?assertEqual(GroupUid, Uid),
+        ?assertEqual(group, Kind),
+        ?assertEqual(0, Offset),
+        {ok, FragmentEntries}
+    end,
+    FindFragment2 = fun(Spec) ->
+        {ok, #fragment_ref{offset = FoundOffset}} = find_fragment(Entries, Spec, GetGroup),
+        FoundOffset
+    end,
+    %% The new fragments can be found normally.
+    ?assertEqual(2040, FindFragment2({offset, 2050})),
+    ?assertEqual(3000, FindFragment2({offset, 10_000})),
+    %% The group's fragments can be found recursively.
+    ?assertEqual(0, FindFragment2({offset, 0})),
+    ?assertEqual(40, FindFragment2({offset, 50})),
+    ?assertEqual(40, FindFragment2({timestamp, Ts - 2000 + 50})),
+    %% Offset and timestamp assertions on flat fragment lists are omitted here;
+    %% they are covered by the property-based tests in prop_SUITE.
+    ok.
+
+%% A group object can be missing (a retention deferred-deletion window) or
+%% briefly unfetchable (a transient S3 error surviving retries). find_fragment
+%% must surface a clean error rather than crash the consumer on a badmatch.
+find_fragment_group_fetch_error_is_surfaced_test() ->
+    GroupUid = rabbitmq_stream_s3:uid(),
+    Entries = entries([
+        #entry{
+            offset = 0, first_timestamp = 1000, last_timestamp = 2000, kind = group, uid = GroupUid
+        }
+    ]),
+    GetGroup = fun(#group_ref{}) -> {error, not_found} end,
+    ?assertEqual(
+        {error, {group_fetch_failed, not_found}},
+        find_fragment(Entries, {offset, 5}, GetGroup)
+    ),
+    ?assertEqual(
+        {error, {group_fetch_failed, not_found}},
+        find_fragment(Entries, {timestamp, 1500}, GetGroup)
+    ).
+
+find_fragment_timestamp_boundary_test() ->
+    %% A flat fragment list (no group), so this isolates fragment selection.
+    %% Each fragment owns 100 offsets and a 1000-unit timestamp span, with a
+    %% gap between fragments so the boundary case is unambiguous.
+    Size = 200,
+    Fragments = [
+        %% {Offset, FirstTs, LastTs}
+        {0, 1000, 2000},
+        {100, 2100, 3000},
+        {200, 3100, 4000}
+    ],
+    Entries = entries([
+        #entry{offset = O, first_timestamp = FTs, last_timestamp = LTs, size = Size, uid = N}
+     || {N, {O, FTs, LTs}} <- lists:enumerate(0, Fragments)
+    ]),
+    NoGroup = fun(_) -> error(unexpected_group_fetch) end,
+    FindFragment2 = fun(Spec) ->
+        {ok, #fragment_ref{offset = FoundOffset}} = find_fragment(Entries, Spec, NoGroup),
+        FoundOffset
+    end,
+    %% A timestamp strictly inside a fragment resolves to that fragment.
+    ?assertEqual(0, FindFragment2({timestamp, 1500})),
+    ?assertEqual(100, FindFragment2({timestamp, 2500})),
+    %% A timestamp in the gap above a fragment snaps to the later fragment,
+    %% matching the right-boundary preference Osiris uses for timestamps.
+    ?assertEqual(100, FindFragment2({timestamp, 2050})),
+    %% Timestamps before the first and after the last fragment clamp to the ends.
+    ?assertEqual(0, FindFragment2({timestamp, 500})),
+    ?assertEqual(200, FindFragment2({timestamp, 5000})),
+    %% The boundary case. A timestamp equal to a fragment's last_ts must resolve
+    %% to that fragment, since the chunk at that timestamp is the fragment's last
+    %% chunk and lives there. Selecting the next fragment skips it. This mirrors
+    %% Osiris, whose segment search treats a segment as too old only when the
+    %% timestamp is strictly greater than the segment's end timestamp.
+    ?assertEqual(0, FindFragment2({timestamp, 2000})),
+    ?assertEqual(100, FindFragment2({timestamp, 3000})),
+    ok.
+
+%% Every kind and the extremes of each field survive the entry layout.
+entries_round_trip_test() ->
+    Entries = [
+        #entry{
+            offset = 0,
+            first_timestamp = -1,
+            last_timestamp = -1,
+            kind = fragment,
+            size = 0,
+            uid = 0
+        },
+        #entry{
+            offset = 1, first_timestamp = 10, last_timestamp = 20, kind = group, uid = 16#ffffffff
+        },
+        #entry{offset = 2, first_timestamp = 30, last_timestamp = 40, kind = kilo_group, uid = 7},
+        #entry{
+            offset = 16#ffffffffffffffff,
+            first_timestamp = 50,
+            last_timestamp = 60,
+            kind = mega_group,
+            size = 16#ffffffffff,
+            uid = 8
+        }
+    ],
+    Bin = entries(Entries),
+    ?assertEqual(4 * ?ENTRY_B, byte_size(Bin)),
+    ?assertEqual(Entries, entry_list(Bin)),
+    ?assertEqual(4, num_entries(Bin)),
+    ?assertEqual(hd(Entries), first_entry(Bin)),
+    ?assertEqual(lists:last(Entries), last_entry(Bin)),
+    ?assertEqual(lists:nth(3, Entries), entry_at(2, Bin)),
+    ?assertEqual(undefined, entry_at(4, Bin)),
+    ?assertEqual(undefined, first_entry(entries([]))),
+    ?assertEqual(undefined, last_entry(entries([]))).
+
+start_index_test() ->
+    Entries = entries([frag_entry(O) || O <- [10, 20, 30]]),
+    ?assertEqual(0, start_index(entries([]), 5)),
+    ?assertEqual(0, start_index(Entries, 5)),
+    ?assertEqual(0, start_index(Entries, 10)),
+    ?assertEqual(0, start_index(Entries, 19)),
+    ?assertEqual(1, start_index(Entries, 20)),
+    ?assertEqual(2, start_index(Entries, 1000)).
+
+group_round_trip_test() ->
+    Entries = entries([frag_entry(O) || O <- [10, 20]]),
+    lists:foreach(
+        fun(Kind) ->
+            Data = serialize_group(Kind, Entries),
+            ?assertEqual(?HEADER_SIZE + 2 * ?ENTRY_B, byte_size(Data)),
+            ?assertEqual(Entries, parse_group(Data))
+        end,
+        [group, kilo_group, mega_group]
+    ),
+    Root = serialize_root(#manifest{first_offset = 10, next_offset = 30, entries = Entries}),
+    ?assertError(function_clause, parse_group(Root)).
+
+rebalance_test() ->
+    Frags = [frag_entry(O) || O <- [10, 20, 30]],
+    Manifest = #manifest{
+        first_offset = 10,
+        first_timestamp = 100,
+        first_last_timestamp = 109,
+        next_offset = 40,
+        total_size = 300,
+        entries = entries(Frags)
+    },
+    ?assertEqual(false, rebalance_candidate(Manifest, 4)),
+    ?assertEqual(
+        {group, entries(lists:sublist(Frags, 2)), 0, 2}, rebalance_candidate(Manifest, 2)
+    ),
+    M1 = apply_edit(rebalance_edit(Manifest, 2, 99), Manifest),
+    ?assertEqual(
+        [
+            #entry{
+                offset = 10, first_timestamp = 100, last_timestamp = 209, kind = group, uid = 99
+            },
+            lists:last(Frags)
+        ],
+        entry_list(M1#manifest.entries)
+    ),
+    ?assertEqual(false, rebalance_candidate(M1, 2)).
+
+frag_entry(O) ->
+    #entry{offset = O, first_timestamp = O * 10, last_timestamp = O * 10 + 9, size = 100, uid = O}.
 
 -endif.

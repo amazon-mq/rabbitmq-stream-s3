@@ -7,6 +7,12 @@ BUILD_DEPS =
 TEST_DEPS = rabbitmq_ct_helpers rabbitmq_ct_client_helpers rabbitmq_stream proper
 LOCAL_DEPS = crypto public_key ssl xmerl
 
+# Building a native record that another module defines fails while that
+# module is not loaded, so tests load every module of the plugin first. See
+# test/rabbitmq_stream_s3_load_cth.erl.
+CT_HOOKS = rabbitmq_stream_s3_load_cth
+EUNIT_ERL_OPTS = -eval 'rabbitmq_stream_s3_load_cth:load_modules()'
+
 DEP_EARLY_PLUGINS = rabbit_common/mk/rabbitmq-early-plugin.mk
 DEP_PLUGINS = rabbit_common/mk/rabbitmq-plugin.mk
 
@@ -27,6 +33,12 @@ fmt:
 
 fmt-check:
 	$(verbose) $(ERLFMT) -c $(ERLFMT_FILES)
+
+# The compiler does not check fields of native records imported from another
+# module. See scripts/check_native_records.escript.
+.PHONY: check-native-records
+check-native-records: test-build
+	$(verbose) scripts/check_native_records.escript ebin test
 
 .PHONY: ct-quick
 ct-quick: test-build

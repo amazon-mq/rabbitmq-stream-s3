@@ -10,6 +10,9 @@ Shared test helpers for rabbitmq_stream_s3 CT suites.
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
+
 -compile([export_all, nowarn_export_all]).
 
 %% Default deadline for the await_offset/1,2 barriers. The reader only has to
@@ -231,17 +234,21 @@ build_manifest(Specs) ->
     {RootEntries, TotalSize, Groups} = build_children(Specs, #{}),
     Manifest =
         case RootEntries of
-            <<>> ->
+            [] ->
                 #manifest{};
-            _ ->
-                ?ENTRY(FirstOffset, FirstTs, FirstLastTs, _, _, _, _) = RootEntries,
+            [
+                #entry{
+                    offset = FirstOffset, first_timestamp = FirstTs, last_timestamp = FirstLastTs
+                }
+                | _
+            ] ->
                 #manifest{
                     first_offset = FirstOffset,
                     next_offset = next_offset(Specs),
                     first_timestamp = FirstTs,
                     first_last_timestamp = FirstLastTs,
                     total_size = TotalSize,
-                    entries = RootEntries
+                    entries = rabbitmq_stream_s3_manifest:entries(RootEntries)
                 }
         end,
     GetGroupFun = fun(#group_ref{offset = O, kind = K, uid = U}) ->
@@ -253,6 +260,27 @@ build_manifest(Specs) ->
         end
     end,
     {Manifest, GetGroupFun}.
+
+-doc "An entries array holding one entry.".
+-spec one_entry(
+    rabbitmq_stream_s3:offset(),
+    osiris:timestamp(),
+    osiris:timestamp(),
+    rabbitmq_stream_s3:kind(),
+    non_neg_integer(),
+    rabbitmq_stream_s3:uid()
+) -> rabbitmq_stream_s3_manifest:entries().
+one_entry(Offset, FirstTs, LastTs, Kind, Size, Uid) ->
+    rabbitmq_stream_s3_manifest:entries([
+        #entry{
+            offset = Offset,
+            first_timestamp = FirstTs,
+            last_timestamp = LastTs,
+            kind = Kind,
+            size = Size,
+            uid = Uid
+        }
+    ]).
 
 %% ------------------------------------------------------------------
 %% Writer helpers
@@ -518,37 +546,38 @@ assert_sequential(Records, First, Last) ->
 %% ------------------------------------------------------------------
 
 build_children(Specs, Groups) ->
-    lists:foldl(
+    {Entries, Size, Groups1} = lists:foldl(
         fun(Spec, {EntriesAcc, SizeAcc, GroupsAcc}) ->
             {Entry, Size, GroupsAcc1} = build_entry(Spec, GroupsAcc),
-            {<<EntriesAcc/binary, Entry/binary>>, SizeAcc + Size, GroupsAcc1}
+            {[Entry | EntriesAcc], SizeAcc + Size, GroupsAcc1}
         end,
-        {<<>>, 0, Groups},
+        {[], 0, Groups},
         Specs
-    ).
+    ),
+    {lists:reverse(Entries), Size, Groups1}.
 
 build_entry({fragment, Props}, Groups) ->
     Offset = maps:get(offset, Props),
     Size = maps:get(size, Props, 64000),
-    FirstTs = maps:get(first_ts, Props, Offset * 10),
-    LastTs = maps:get(last_ts, Props, (Offset + 1) * 10),
-    Uid = maps:get(uid, Props, rabbitmq_stream_s3:uid()),
-    Entry = ?ENTRY(Offset, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid),
+    Entry = #entry{
+        offset = Offset,
+        first_timestamp = maps:get(first_ts, Props, Offset * 10),
+        last_timestamp = maps:get(last_ts, Props, (Offset + 1) * 10),
+        size = Size,
+        uid = maps:get(uid, Props, rabbitmq_stream_s3:uid())
+    },
     {Entry, Size, Groups};
-build_entry({group, Children}, Groups) ->
-    build_group_entry(?MANIFEST_KIND_GROUP, Children, Groups);
-build_entry({kilo_group, Children}, Groups) ->
-    build_group_entry(?MANIFEST_KIND_KILO_GROUP, Children, Groups);
-build_entry({mega_group, Children}, Groups) ->
-    build_group_entry(?MANIFEST_KIND_MEGA_GROUP, Children, Groups).
-
-build_group_entry(Kind, Children, Groups0) ->
+build_entry({Kind, Children}, Groups0) when
+    Kind =:= group orelse Kind =:= kilo_group orelse Kind =:= mega_group
+->
     {ChildEntries, TotalSize, Groups1} = build_children(Children, Groups0),
-    ?ENTRY(Offset, FirstTs, _, _, _, _, _) = ChildEntries,
-    ?ENTRY(_, _, LastTs, _, _, _) = rabbitmq_stream_s3_array:last(?ENTRY_B, ChildEntries),
+    [#entry{offset = Offset, first_timestamp = FirstTs} | _] = ChildEntries,
+    #entry{last_timestamp = LastTs} = lists:last(ChildEntries),
     Uid = rabbitmq_stream_s3:uid(),
-    Entry = ?ENTRY(Offset, FirstTs, LastTs, Kind, 0, Uid),
-    Groups2 = Groups1#{{Offset, Kind, Uid} => ChildEntries},
+    Entry = #entry{
+        offset = Offset, first_timestamp = FirstTs, last_timestamp = LastTs, kind = Kind, uid = Uid
+    },
+    Groups2 = Groups1#{{Offset, Kind, Uid} => rabbitmq_stream_s3_manifest:entries(ChildEntries)},
     {Entry, TotalSize, Groups2}.
 
 next_offset(Specs) ->

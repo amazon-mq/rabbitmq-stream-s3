@@ -17,6 +17,10 @@ returned by the functional core module.
 -include("include/logging.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, root_meta, manifest, edit]).
+
 -export([start_link/1, format_state/1, status/1, status/2]).
 -export([evaluate_local_retention/1, evaluate_local_retention/2]).
 -export([evaluate_remote_retention/1, evaluate_remote_retention/2]).
@@ -57,7 +61,7 @@ returned by the functional core module.
     counter :: counters:counters_ref(),
     fragment_target_size :: non_neg_integer(),
     reference :: term(),
-    epoch :: non_neg_integer()
+    epoch :: rabbitmq_stream_s3:epoch()
 }).
 
 -define(OFFSET_FORMATTER, {?MODULE, identity_formatter, []}).
@@ -294,13 +298,13 @@ returned by the functional core module.
     %% await_offset callers that arrived before the manifest was reconciled,
     %% while there is no core to wait on. They are handed to the core once it
     %% exists.
-    early_waiters = [] :: [{osiris:offset(), gen_server:from()}],
+    early_waiters = [] :: [{rabbitmq_stream_s3:offset(), gen_server:from()}],
     %% Fragments currently being retried after a non-transient (confirmed-fatal)
     %% upload error, keyed by transfer Ref with their first offset. The pipeline
     %% stalls head-of-line, but several fragments can each hit a non-transient
     %% error, so this is a set; the upload_stalled_offset gauge reflects the
     %% lowest (head) stalled offset, or 0 when empty.
-    stalled_transfers = #{} :: #{reference() => osiris:offset()},
+    stalled_transfers = #{} :: #{reference() => rabbitmq_stream_s3:offset()},
     %% Set when the core asks to shut down (the stream's metadata node was
     %% deleted). The handler that executed the effect returns {stop, normal}.
     stopping = false :: boolean(),
@@ -312,7 +316,7 @@ returned by the functional core module.
     %% milliseconds, and the bound of the last GC sweep a run made. See
     %% rabbitmq_stream_s3_history_reaper.
     history_reap :: {reference(), integer()} | undefined,
-    history_swept_bound :: osiris:offset() | undefined
+    history_swept_bound :: rabbitmq_stream_s3:offset() | undefined
 }).
 
 -doc "Start a remote replica reader for the given stream.".
@@ -737,7 +741,7 @@ terminate(
     _ = close_log(State),
     ok = delete_metrics(MetricsId),
     rabbitmq_stream_s3_registry:unregister_name({StreamId, node()}),
-    rabbitmq_stream_s3_manifest:evict_group_cache(StreamId),
+    rabbitmq_stream_s3_group_store:evict_group_cache(StreamId),
     %% On the writer node the manifest cache row is written by put_manifest and
     %% has no osiris member registered to monitor it, so it is released here
     %% when the stream is being torn down. `stopping` is set only when the
@@ -1087,32 +1091,20 @@ deletable_now(Refs, #manifest{history = History}) ->
 %% Persist (executed in spawned task)
 %% ------------------------------------------------------------------
 
--spec do_upload_group(stream_id(), rabbitmq_stream_s3:kind(), binary()) ->
+-spec do_upload_group(
+    stream_id(), rabbitmq_stream_s3:group_kind(), rabbitmq_stream_s3_manifest:entries()
+) ->
     {ok, rabbitmq_stream_s3:uid()} | {error, term()}.
 do_upload_group(StreamId, Kind, Entries) ->
     Uid = rabbitmq_stream_s3:uid(),
-    %% First offset from the first entry in the group.
-    <<FirstOffset:64/unsigned, FirstTs:64/signed, _/binary>> = Entries,
+    #entry{offset = FirstOffset} = rabbitmq_stream_s3_manifest:first_entry(Entries),
     GroupRef = #group_ref{offset = FirstOffset, kind = Kind, uid = Uid},
     Key = rabbitmq_stream_s3:group_key(StreamId, GroupRef),
-    Header = serialize_group_header(Kind, FirstOffset, FirstTs),
-    Data = <<Header/binary, Entries/binary>>,
+    Data = rabbitmq_stream_s3_manifest:serialize_group(Kind, Entries),
     case rabbitmq_stream_s3_api:put(Key, Data) of
         ok -> {ok, Uid};
         {error, _} = Err -> Err
     end.
-
-serialize_group_header(Kind, FirstOffset, FirstTs) ->
-    {Magic, Version} = group_magic(Kind),
-    <<Magic/binary, Version:32/unsigned, FirstOffset:64/unsigned, 0:64/unsigned, FirstTs:64/signed,
-        0:64/signed, 0:2/unsigned, 0:70/unsigned>>.
-
-group_magic(?MANIFEST_KIND_GROUP) ->
-    {<<?MANIFEST_GROUP_MAGIC>>, ?MANIFEST_GROUP_VERSION};
-group_magic(?MANIFEST_KIND_KILO_GROUP) ->
-    {<<?MANIFEST_KILO_GROUP_MAGIC>>, ?MANIFEST_KILO_GROUP_VERSION};
-group_magic(?MANIFEST_KIND_MEGA_GROUP) ->
-    {<<?MANIFEST_MEGA_GROUP_MAGIC>>, ?MANIFEST_MEGA_GROUP_VERSION}.
 
 -type commit() :: #{
     revision := rabbitmq_stream_s3_db:revision(),
@@ -1519,18 +1511,19 @@ on_remote_retention(Edit, Refs, StreamId, Core0, State) ->
 -spec maybe_spawn_group_retention(
     #manifest{}, [osiris:retention_spec()], integer(), stream_id(), #state{}
 ) -> #state{}.
-maybe_spawn_group_retention(
-    #manifest{entries = <<_:64, _:64/signed, _:64/signed, Kind:8, _:40, _:32, _/binary>>} =
-        Manifest,
-    Retention,
-    Now,
-    StreamId,
-    State
-) when Kind =/= ?MANIFEST_KIND_FRAGMENT ->
+maybe_spawn_group_retention(Manifest, Retention, Now, StreamId, State) ->
+    case rabbitmq_stream_s3_manifest:first_entry(Manifest#manifest.entries) of
+        #entry{kind = Kind} when Kind =/= fragment ->
+            spawn_group_retention(Manifest, Retention, Now, StreamId, State);
+        _ ->
+            State
+    end.
+
+spawn_group_retention(Manifest, Retention, Now, StreamId, State) ->
     Self = self(),
     #state{tasks = Tasks0, task_io = Io} = State,
     Gen = rabbitmq_stream_s3_replica_reader_tasks:generation(Tasks0),
-    GetGroupFun = rabbitmq_stream_s3_manifest:get_cached_group_fun(StreamId),
+    GetGroupFun = rabbitmq_stream_s3_group_store:get_cached_group_fun(StreamId),
     {Pid, MonRef} = spawn_monitor(fun() ->
         logger:set_process_metadata(#{domain => ?RMQLOG_DOMAIN_STREAM_S3}),
         Result =
@@ -1555,9 +1548,7 @@ maybe_spawn_group_retention(
         core = Core,
         tasks = Tasks,
         task_io = Io#{retention => #{mon => MonRef, pid => Pid, timer => TRef}}
-    };
-maybe_spawn_group_retention(_Manifest, _Retention, _Now, _StreamId, State) ->
-    State.
+    }.
 
 %% ------------------------------------------------------------------
 %% Reading
@@ -1571,7 +1562,7 @@ resolve_manifest(StreamId) ->
     FromStore = fun() -> resolve_manifest_from_store(StreamId) end,
     rabbitmq_stream_s3_manifest_replica:with_manifest(StreamId, #{
         resolved => fun(M) ->
-            case classify_cache_result(M, catch rabbitmq_stream_s3_db:get(StreamId)) of
+            case classify_cache_result(M, get_metadata(StreamId)) of
                 {ok, _} = Ok -> Ok;
                 resolve_from_store -> resolve_manifest_from_store(StreamId)
             end
@@ -1600,7 +1591,8 @@ resolve_manifest(StreamId) ->
 %% authoritative store resolution, which is correct. The writer's own node
 %% keeps a current cached revision (persist_complete stamps it), so its
 %% legitimate cache hits are still served without an object-store GET.
--spec classify_cache_result(#manifest{}, term()) -> {ok, #manifest{}} | resolve_from_store.
+-spec classify_cache_result(#manifest{}, metadata_result()) ->
+    {ok, #manifest{}} | resolve_from_store.
 classify_cache_result(#manifest{revision = Rev} = M, {ok, #{revision := Rev}}) ->
     %% Cache revision matches the committed revision: trust it.
     {ok, M};
@@ -1622,17 +1614,28 @@ classify_cache_result(#manifest{}, _MetadataUnavailable) ->
 %% local log and orphan the real remote objects (Local authority).
 -spec resolve_manifest_from_store(stream_id()) -> {ok, #manifest{}} | {retry, term()}.
 resolve_manifest_from_store(StreamId) ->
-    classify_store_result(catch rabbitmq_stream_s3_db:get(StreamId), StreamId).
+    classify_store_result(get_metadata(StreamId), StreamId).
+
+-type metadata_result() :: {ok, rabbitmq_stream_s3_db:entry()} | {error, term()}.
+
+%% Look up the stream's metadata, turning an exception into an error so that
+%% the classifiers treat it like any other unavailable store.
+-spec get_metadata(stream_id()) -> metadata_result().
+get_metadata(StreamId) ->
+    try
+        rabbitmq_stream_s3_db:get(StreamId)
+    catch
+        Class:Reason:Stacktrace -> {error, {Class, Reason, Stacktrace}}
+    end.
 
 %% Decide what a metadata-store lookup means for manifest resolution. Split out
 %% (with classify_object_result/3) so the classification is unit-testable
 %% without a real store.
--spec classify_store_result(term(), stream_id()) -> {ok, #manifest{}} | {retry, term()}.
+-spec classify_store_result(metadata_result(), stream_id()) -> {ok, #manifest{}} | {retry, term()}.
 classify_store_result({ok, #{uid := Uid, epoch := Epoch, revision := Rev}}, StreamId) ->
     Ref = #manifest_ref{revision = Rev, epoch = Epoch, uid = Uid},
     Key = rabbitmq_stream_s3:manifest_key(StreamId, Ref),
     case classify_object_result(rabbitmq_stream_s3_api:get(Key, #{}), Rev, Key) of
-        {ok, #manifest{revision = 0} = Manifest} -> {ok, Manifest};
         {ok, #manifest{} = Manifest} -> {ok, Manifest#manifest{ref = Ref}};
         Retry -> Retry
     end;
@@ -1642,10 +1645,7 @@ classify_store_result({error, not_found}, _StreamId) ->
 classify_store_result({error, Reason}, _StreamId) ->
     %% The metadata store errored. We cannot tell whether this stream is new or
     %% has a manifest, so we must not assume empty.
-    {retry, {metadata_unavailable, Reason}};
-classify_store_result(Other, _StreamId) ->
-    %% A `catch`-ed exception from the store lookup.
-    {retry, {metadata_unavailable, Other}}.
+    {retry, {metadata_unavailable, Reason}}.
 
 %% Decide what an object-store GET of the manifest object means, given the
 %% Khepri revision that referenced it.
@@ -1761,7 +1761,9 @@ leader_overview(WriterPid, Attempts) ->
 -spec plan(
     rabbitmq_stream_s3_timeline:decision(),
     #manifest{},
-    {empty | {osiris:offset(), osiris:offset()}, [{osiris:epoch(), osiris:offset()}]},
+    {empty | {rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()}, [
+        {rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset()}
+    ]},
     #state{}
 ) ->
     {ok, #{
@@ -1824,7 +1826,7 @@ plan(
             %% A group that cannot be read would leave its children unlisted
             %% and leaked, so the reset fails and is retried instead. A group
             %% that is gone was deleted by retention along with its children.
-            GetGroup = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+            GetGroup = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
             Strict = fun(GroupRef) ->
                 case GetGroup(GroupRef) of
                     {ok, _} = Ok -> Ok;
@@ -1858,7 +1860,7 @@ kept_epochs(#manifest{epochs = Epochs}, LeaderEpochs) ->
 
 truncation_io(StreamId) ->
     #{
-        get_group => rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+        get_group => rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
         read_index => fun(#fragment_ref{size = Size} = Ref) ->
             Key = rabbitmq_stream_s3:fragment_key(StreamId, Ref),
             rabbitmq_stream_s3_api:get_range(Key, {?SEGMENT_HEADER_B + Size, undefined})
@@ -2054,7 +2056,7 @@ delete_refs(StreamId, Trigger, Refs) ->
 %% invariants require, and so first_offset only moves forward: it feeds the
 %% first_offset counter and GC. See the Reset safety invariant in
 %% docs/invariants.md.
--spec reset_manifest(osiris:offset(), rabbitmq_stream_s3_db:revision()) -> #manifest{}.
+-spec reset_manifest(rabbitmq_stream_s3:offset(), rabbitmq_stream_s3_db:revision()) -> #manifest{}.
 reset_manifest(LocalFirst, Revision) ->
     #manifest{first_offset = LocalFirst, next_offset = LocalFirst, revision = Revision}.
 
@@ -2167,7 +2169,7 @@ start_reading0(
 %% therefore equivalent to comparing against the stalled fragment's offset, and
 %% mirrors the check start_reading0/1 makes against StartOffset at reader init.
 -spec local_log_ahead(#state{}) ->
-    {true, osiris:offset(), osiris:offset()} | false.
+    {true, rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()} | false.
 local_log_ahead(#state{cfg = #cfg{shared = Shared}, core = Core}) ->
     NextOffset = (rabbitmq_stream_s3_replica_reader_core:manifest(Core))#manifest.next_offset,
     LocalFirst = osiris_log_shared:first_chunk_id(Shared),
@@ -2187,7 +2189,9 @@ local_log_ahead(#state{cfg = #cfg{shared = Shared}, core = Core}) ->
 %% left in S3 for orphan garbage collection. resolve_and_start/1 handles a
 %% transient resolution failure by scheduling a retry, so recovery is not lost
 %% to a store blip.
--spec handle_local_log_ahead(osiris:offset(), osiris:offset(), term(), #state{}) -> #state{}.
+-spec handle_local_log_ahead(
+    rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset(), term(), #state{}
+) -> #state{}.
 handle_local_log_ahead(
     LocalFirst, NextOffset, Reason, #state{cfg = #cfg{stream = StreamId}} = State0
 ) ->
@@ -2721,9 +2725,9 @@ apply_retry_decisions([{drop, _Reason}], _Dir, _Meta, State) ->
 on_group_upload_completed(Kind, State) ->
     Idx =
         case Kind of
-            ?MANIFEST_KIND_GROUP -> ?C_GROUPS_CREATED;
-            ?MANIFEST_KIND_KILO_GROUP -> ?C_KILO_GROUPS_CREATED;
-            ?MANIFEST_KIND_MEGA_GROUP -> ?C_MEGA_GROUPS_CREATED;
+            group -> ?C_GROUPS_CREATED;
+            kilo_group -> ?C_KILO_GROUPS_CREATED;
+            mega_group -> ?C_MEGA_GROUPS_CREATED;
             undefined -> undefined
         end,
     case Idx of
@@ -3044,8 +3048,12 @@ apply_task_crash(retention, Reason, #state{tasks = Tasks0, cfg = #cfg{stream = S
     ),
     apply_retention_decisions(Decisions, State0#state{tasks = Tasks}).
 
+on_manifest_resolved(Manifest, State) ->
+    on_manifest_resolved(rabbitmq_stream_s3_manifest:is_empty(Manifest), Manifest, State).
+
 on_manifest_resolved(
-    #manifest{entries = <<>>} = Manifest,
+    true,
+    Manifest,
     #state{cfg = #cfg{stream = StreamId, epoch = Epoch}} = State
 ) ->
     %% A new stream, or a reset one. Its first_timestamp is the -1 sentinel,
@@ -3060,6 +3068,7 @@ on_manifest_resolved(
     ok = rabbitmq_stream_s3_manifest_replica:put_manifest(StreamId, Manifest, Epoch),
     State;
 on_manifest_resolved(
+    false,
     #manifest{first_offset = ManifestFirst, first_timestamp = ManifestFirstTs} = Manifest,
     #state{cfg = #cfg{stream = StreamId, epoch = Epoch, counter = Cnt}} = State
 ) ->
@@ -3096,12 +3105,12 @@ on_remote_retention_deleted(Refs, StreamId, State) ->
         fun
             (#fragment_ref{}, Acc) ->
                 maps:update_with(?C_FRAGMENTS_DELETED, fun(N) -> N + 1 end, 1, Acc);
-            (#group_ref{kind = ?MANIFEST_KIND_GROUP} = GroupRef, Acc) ->
-                rabbitmq_stream_s3_manifest:clear_group_cache(StreamId, GroupRef),
+            (#group_ref{kind = group} = GroupRef, Acc) ->
+                rabbitmq_stream_s3_group_store:clear_group_cache(StreamId, GroupRef),
                 maps:update_with(?C_GROUPS_DELETED, fun(N) -> N + 1 end, 1, Acc);
-            (#group_ref{kind = ?MANIFEST_KIND_KILO_GROUP}, Acc) ->
+            (#group_ref{kind = kilo_group}, Acc) ->
                 maps:update_with(?C_KILO_GROUPS_DELETED, fun(N) -> N + 1 end, 1, Acc);
-            (#group_ref{kind = ?MANIFEST_KIND_MEGA_GROUP}, Acc) ->
+            (#group_ref{kind = mega_group}, Acc) ->
                 maps:update_with(?C_MEGA_GROUPS_DELETED, fun(N) -> N + 1 end, 1, Acc)
         end,
         #{},
@@ -3127,10 +3136,10 @@ classify_store_result_transient_error_retries_test() ->
         {retry, {metadata_unavailable, timeout}},
         classify_store_result({error, timeout}, <<"s">>)
     ),
-    %% A caught exception (the `catch` returns a non-tuple or {'EXIT', _}).
+    %% An exception raised by the store lookup.
     ?assertMatch(
-        {retry, {metadata_unavailable, _}},
-        classify_store_result({'EXIT', {badarg, []}}, <<"s">>)
+        {retry, {metadata_unavailable, {exit, noproc, []}}},
+        classify_store_result({error, {exit, noproc, []}}, <<"s">>)
     ).
 
 %% A genuinely absent metadata node resolves to an empty manifest.
@@ -3290,7 +3299,7 @@ classify_cache_result_ahead_revision_resolves_from_store_test() ->
 classify_cache_result_metadata_unavailable_resolves_from_store_test() ->
     M = #manifest{next_offset = 50, revision = 7},
     ?assertEqual(resolve_from_store, classify_cache_result(M, {error, timeout})),
-    ?assertEqual(resolve_from_store, classify_cache_result(M, {'EXIT', {badarg, []}})).
+    ?assertEqual(resolve_from_store, classify_cache_result(M, {error, {exit, noproc, []}})).
 
 %% Build a minimal state whose live local log first offset and manifest
 %% next_offset are set to the given values, for exercising local_log_ahead/1.

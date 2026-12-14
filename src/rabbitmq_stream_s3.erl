@@ -5,6 +5,33 @@
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-export_record([fragment_ref, manifest_ref, group_ref]).
+
+%% A pointer to a fragment object. Together with the stream ID this has all
+%% the necessary info to construct the fragment's S3 key and locate the index
+%% boundary within the object.
+-record #fragment_ref{
+    offset :: rabbitmq_stream_s3:offset(),
+    uid :: rabbitmq_stream_s3:uid(),
+    size :: non_neg_integer()
+}.
+
+%% A pointer to a manifest root object. The revision is the Khepri revision the
+%% root was committed at, or would have been if its commit had succeeded.
+-record #manifest_ref{
+    epoch :: rabbitmq_stream_s3:epoch(),
+    uid :: rabbitmq_stream_s3:uid(),
+    revision = 0 :: non_neg_integer()
+}.
+
+%% A pointer to a group object. Together with the stream ID this has all of
+%% the necessary info to create the group's object key.
+-record #group_ref{
+    offset :: rabbitmq_stream_s3:offset(),
+    kind :: rabbitmq_stream_s3:group_kind(),
+    uid :: rabbitmq_stream_s3:uid()
+}.
+
 -doc """
 A unique, randomly generated ID.
 
@@ -17,7 +44,23 @@ With 32 bits and N competing pairs, collision probability is ~N^2/2^32. In
 practice, elections producing competing uploads at the same offset are rare,
 so 32 bits is sufficient.
 """.
--type uid() :: non_neg_integer().
+-nominal uid() :: 0..16#ffffffff.
+
+-doc """
+An Osiris offset: a record offset or the offset of a chunk's first record
+(its chunk ID).
+
+This is nominal so that Dialyzer reports an offset passed where an epoch,
+a byte offset or a UID is expected. Plain integers, such as those returned
+by Osiris functions, are still accepted.
+""".
+-nominal offset() :: osiris:offset().
+
+-doc "An Osiris epoch.".
+-nominal epoch() :: osiris:epoch().
+
+-doc "A position in bytes within a file, an object or a buffer.".
+-nominal byte_offset() :: non_neg_integer().
 
 -doc """
 A key within a bucket.
@@ -28,25 +71,11 @@ This identifies an object. Typically keys look like Unix paths, for example
 -type key() :: binary().
 
 -doc """
-An entry in the entries array of a manifest.
-
-This binary representation is the same for the root manifest and all kinds of
-groups. See the `?ENTRY` macro for more.
+What a manifest entry points to: a fragment, or a group object. A group holds
+fragments, a kilo-group holds groups and a mega-group holds kilo-groups.
 """.
--type entry() :: <<_:(?ENTRY_B * 8)>>.
--doc """
-An array of `entry()`s.
-
-These are always sorted by offset ascending, and these arrays can be searched
-efficiently using the `rabbitmq_stream_s3_array` module.
-""".
--type entries() :: <<_:_*(?ENTRY_B * 8)>>.
-
--type kind() ::
-    ?MANIFEST_KIND_FRAGMENT
-    | ?MANIFEST_KIND_GROUP
-    | ?MANIFEST_KIND_KILO_GROUP
-    | ?MANIFEST_KIND_MEGA_GROUP.
+-type kind() :: fragment | group_kind().
+-type group_kind() :: group | kilo_group | mega_group.
 
 -type milliseconds() :: non_neg_integer().
 
@@ -56,14 +85,16 @@ efficiently using the `rabbitmq_stream_s3_array` module.
     max_age := milliseconds()
 }.
 
--type range() :: empty | {From :: osiris:offset(), To :: osiris:offset()}.
+-type range() :: empty | {From :: offset(), To :: offset()}.
 
 -export_type([
     uid/0,
+    offset/0,
+    epoch/0,
+    byte_offset/0,
     key/0,
-    entry/0,
-    entries/0,
     kind/0,
+    group_kind/0,
     milliseconds/0,
     retention_spec/0,
     range/0
@@ -117,8 +148,20 @@ ensure_stream_id(Name) when is_list(Name) ->
 
 -doc "Formats a UID as human-readable text".
 -spec format_uid(uid()) -> <<_:64>>.
-format_uid(Uid) when is_integer(Uid) andalso Uid >= 0 ->
+format_uid(Uid) when is_integer(Uid) andalso Uid >= 0 andalso Uid =< 16#ffffffff ->
     binary:encode_hex(<<Uid:32/unsigned>>, lowercase).
+
+%% The inverse of `format_uid/1'. Raises `badarg' for anything else, including
+%% upper case hex, which `format_uid/1' does not write.
+-spec parse_uid(binary()) -> uid().
+parse_uid(<<_:8/binary>> = Hex) ->
+    <<Uid:32/unsigned>> = binary:decode_hex(Hex),
+    case format_uid(Uid) of
+        Hex -> Uid;
+        _ -> error(badarg)
+    end;
+parse_uid(_) ->
+    error(badarg).
 
 -doc """
 Creates a basename of a file or key which corresponds to the offset with the
@@ -126,11 +169,11 @@ given suffix.
 
 The offset is padded with leading zeroes to a width of 20.
 """.
--spec offset_filename(osiris:offset(), Suffix :: binary()) -> filename().
+-spec offset_filename(offset(), Suffix :: binary()) -> filename().
 offset_filename(Offset, Suffix) when is_integer(Offset) andalso is_binary(Suffix) ->
     <<(pad_zeroes(Offset))/binary, $., Suffix/binary>>.
 
--spec pad_zeroes(osiris:offset()) -> <<_:20 * 8>>.
+-spec pad_zeroes(offset()) -> <<_:20 * 8>>.
 pad_zeroes(Offset) ->
     %% Same as `io_lib:format("~20..0B", [Offset])` but much more efficient.
     %% NOTE: 2^64 is 20 digits.
@@ -185,7 +228,7 @@ parse_root_filename(Filename) ->
                 {ok, #manifest_ref{
                     revision = binary_to_integer(RevBin),
                     epoch = binary_to_integer(EpochBin),
-                    uid = binary_to_integer(UidBin, 16)
+                    uid = parse_uid(UidBin)
                 }}
             catch
                 error:badarg -> error
@@ -207,16 +250,16 @@ group_key(StreamId, #group_ref{uid = Uid, kind = Kind, offset = Offset}) ->
     manifest_key(StreamId, pad_zeroes(Offset), Uid, group_name(Kind)).
 
 %% TODO: this should be private.
--spec group_name(kind()) -> binary().
-group_name(?MANIFEST_KIND_GROUP) -> <<"group">>;
-group_name(?MANIFEST_KIND_KILO_GROUP) -> <<"kgroup">>;
-group_name(?MANIFEST_KIND_MEGA_GROUP) -> <<"mgroup">>.
+-spec group_name(group_kind()) -> binary().
+group_name(group) -> <<"group">>;
+group_name(kilo_group) -> <<"kgroup">>;
+group_name(mega_group) -> <<"mgroup">>.
 
 -doc "Returns next largest group above the given group".
--spec next_group(kind()) -> kind().
-next_group(?MANIFEST_KIND_FRAGMENT) -> ?MANIFEST_KIND_GROUP;
-next_group(?MANIFEST_KIND_GROUP) -> ?MANIFEST_KIND_KILO_GROUP;
-next_group(?MANIFEST_KIND_KILO_GROUP) -> ?MANIFEST_KIND_MEGA_GROUP.
+-spec next_group(kind()) -> group_kind().
+next_group(fragment) -> group;
+next_group(group) -> kilo_group;
+next_group(kilo_group) -> mega_group.
 
 -doc "Returns the key for the given fragment ref".
 -spec fragment_key(stream_id(), #fragment_ref{}) -> key().
@@ -224,7 +267,7 @@ fragment_key(StreamId, #fragment_ref{offset = Offset, uid = Uid}) ->
     fragment_key(StreamId, Offset, Uid).
 
 -doc "Returns the key for the given fragment offset and UID".
--spec fragment_key(stream_id(), osiris:offset(), uid()) -> key().
+-spec fragment_key(stream_id(), offset(), uid()) -> key().
 fragment_key(StreamId, Offset, Uid) when
     is_binary(StreamId) andalso is_integer(Offset) andalso is_integer(Uid)
 ->
@@ -280,21 +323,21 @@ split_key(_Key) ->
     undefined.
 
 -doc "Extracts the first offset from a segment filename".
--spec segment_file_offset(file:filename_all()) -> osiris:offset().
+-spec segment_file_offset(file:filename_all()) -> offset().
 segment_file_offset(Filename) ->
     filename_offset(filename:basename(Filename, <<".segment">>)).
 
 -doc "Extracts the first offset from an index filename".
--spec index_file_offset(file:filename_all()) -> osiris:offset().
+-spec index_file_offset(file:filename_all()) -> offset().
 index_file_offset(Filename) ->
     filename_offset(filename:basename(Filename, <<".index">>)).
 
 -doc "Extracts the first offset from a fragment key".
--spec fragment_key_offset(key()) -> osiris:offset().
+-spec fragment_key_offset(key()) -> offset().
 fragment_key_offset(Key) ->
     filename_offset(filename:rootname(filename:basename(Key, <<".fragment">>))).
 
--spec filename_offset(file:filename_all()) -> osiris:offset().
+-spec filename_offset(file:filename_all()) -> offset().
 filename_offset(Basename) when is_binary(Basename) ->
     binary_to_integer(Basename);
 filename_offset(Basename) when is_list(Basename) ->
@@ -305,7 +348,26 @@ filename_offset(Basename) when is_list(Basename) ->
 
 format_uid_test() ->
     ?assertEqual(<<"00000000">>, format_uid(0)),
+    ?assertEqual(<<"ffffffff">>, format_uid(16#ffffffff)),
+    ?assertError(function_clause, format_uid(16#100000000)),
+    ?assertError(function_clause, format_uid(-1)),
     ok.
+
+parse_uid_test() ->
+    ?assertEqual(16#0a1b2c3d, parse_uid(<<"0a1b2c3d">>)),
+    ?assertEqual(16#ffffffff, parse_uid(format_uid(16#ffffffff))),
+    ?assertError(badarg, parse_uid(<<"0A1B2C3D">>)),
+    ?assertError(badarg, parse_uid(<<"-1">>)),
+    ?assertError(badarg, parse_uid(<<"0a1b2c3d4">>)),
+    ?assertError(badarg, parse_uid(<<"0a1b2c3g">>)).
+
+parse_root_filename_rejects_malformed_uids_test() ->
+    ?assertMatch(
+        {ok, #manifest_ref{revision = 7, epoch = 3, uid = 16#aabb0011}},
+        parse_root_filename(<<"root.00000000000000000007.3.aabb0011.manifest">>)
+    ),
+    ?assertEqual(error, parse_root_filename(<<"root.7.3.-1.manifest">>)),
+    ?assertEqual(error, parse_root_filename(<<"root.7.3.aabb00112.manifest">>)).
 
 index_file_offset_test() ->
     %% Relative? Absolute? No directory at all? Doesn't matter. The answer

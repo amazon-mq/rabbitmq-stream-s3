@@ -36,6 +36,10 @@ have a way to form a barrier. To assert the results of retention we use the
 -include_lib("rabbitmq_stream_s3/include/rabbitmq_stream_s3.hrl").
 -include_lib("rabbit/include/rabbit_khepri.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [root_meta, manifest]).
+
 -import(rabbitmq_stream_s3_test_helpers, [
     start_writer/2,
     start_writer/3,
@@ -165,13 +169,21 @@ init_per_testcase(TestCase, Config) ->
 end_per_testcase(_TestCase, Config) ->
     %% Stop the writer if still running (cascades to replica reader).
     WriterCfg = ?config(writer_cfg, Config),
-    catch osiris_writer:stop(WriterCfg),
+    try
+        osiris_writer:stop(WriterCfg)
+    catch
+        _:_ -> ok
+    end,
     %% Restore the default API backend in case a test swapped in the fault
     %% backend, and drop any armed fault rules.
     application:set_env(
         rabbitmq_stream_s3, rabbitmq_stream_s3_api, rabbitmq_stream_s3_api_fs
     ),
-    catch rabbitmq_stream_s3_api_fault:reset(),
+    try
+        rabbitmq_stream_s3_api_fault:reset()
+    catch
+        _:_ -> ok
+    end,
     %% Clean up any per-test app env overrides.
     application:unset_env(rabbitmq_stream_s3, fragment_target_size),
     application:unset_env(rabbitmq_stream_s3, persist_threshold),
@@ -796,8 +808,12 @@ lost_transfer_result_recovered_by_deadline(Config) ->
             ct:fail("governor interceptor never received a resubmission")
         end
     after
-        catch unregister(rabbitmq_stream_s3_governor),
-        catch exit(Interceptor, kill),
+        try
+            unregister(rabbitmq_stream_s3_governor)
+        catch
+            error:badarg -> ok
+        end,
+        exit(Interceptor, kill),
         %% Restore the real governor for subsequent tests.
         {ok, _} = supervisor:restart_child(
             rabbitmq_stream_s3_sup, rabbitmq_stream_s3_governor
@@ -1717,7 +1733,7 @@ uploads_rebalance_into_group(Config) ->
 
     %% Read from offset 0 through the group and verify all records are readable.
     Manifest = rabbitmq_stream_s3_manifest_replica:get_manifest(StreamId),
-    GetGroupFun = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+    GetGroupFun = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
     %% The iterator should be able to walk all fragments (descending into the group).
     AllRefs = rabbitmq_stream_s3_fragment_iterator:all_refs(Manifest, GetGroupFun),
     FragRefs = [R || #fragment_ref{} = R <- AllRefs],
@@ -2283,7 +2299,7 @@ live_fragment_offsets(StreamId) ->
     lists:sort([
         O
      || #fragment_ref{offset = O} <- rabbitmq_stream_s3_fragment_iterator:all_refs(
-            Manifest, rabbitmq_stream_s3_manifest:get_group_fun(StreamId)
+            Manifest, rabbitmq_stream_s3_group_store:get_group_fun(StreamId)
         ),
         O >= Manifest#manifest.first_offset
     ]).

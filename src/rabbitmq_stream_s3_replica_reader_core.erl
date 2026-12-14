@@ -12,6 +12,10 @@ testable without mocks or timing.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [manifest_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest, edit]).
+
 -export([
     init/2,
     manifest/1,
@@ -44,7 +48,7 @@ testable without mocks or timing.
 -record(cfg, {
     stream :: stream_id(),
     dir :: directory(),
-    epoch :: non_neg_integer(),
+    epoch :: rabbitmq_stream_s3:epoch(),
     reference :: term(),
     persist_threshold :: non_neg_integer(),
     persist_interval_ms :: non_neg_integer(),
@@ -73,7 +77,7 @@ testable without mocks or timing.
     %% Edits computed at persist start time, used for broadcast on completion.
     persisting_edits = [] :: [#edit{}],
     %% Callers blocked on await_offset.
-    waiters :: [{osiris:offset(), gen_server:from()}],
+    waiters :: [{rabbitmq_stream_s3:offset(), gen_server:from()}],
     %% Whether a group upload is currently in flight.
     rebalance_in_flight = false :: boolean(),
     %% Whether a retention evaluation is currently in flight (async group download).
@@ -102,10 +106,10 @@ testable without mocks or timing.
     | {start_persist, #manifest{}, non_neg_integer(), term(), rabbitmq_stream_s3_db:revision(), [
         #edit{}
     ]}
-    | {upload_group, stream_id(), rabbitmq_stream_s3:kind(), binary(), non_neg_integer(),
-        non_neg_integer()}
+    | {upload_group, stream_id(), rabbitmq_stream_s3:group_kind(),
+        rabbitmq_stream_s3_manifest:entries(), non_neg_integer(), non_neg_integer()}
     | {start_retention_eval, stream_id(), directory()}
-    | {update_range, osiris:offset(), osiris:offset()}
+    | {update_range, rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()}
     | {broadcast, stream_id(), [#edit{}]}
     | {evaluate_retention, stream_id(), directory()}
     | {reply_waiters, [{gen_server:from(), ok}]}
@@ -170,8 +174,11 @@ init(Manifest, Opts) ->
 %% The anchor already exists iff the stream has already tiered a fragment, which a
 %% non-empty manifest witnesses. A re-write would be idempotent but adds a Khepri
 %% round-trip to the restart path, so skip it when the manifest already has data.
-initial_anchor(#manifest{entries = <<>>}) -> pending;
-initial_anchor(#manifest{}) -> done.
+initial_anchor(#manifest{} = Manifest) ->
+    case rabbitmq_stream_s3_manifest:is_empty(Manifest) of
+        true -> pending;
+        false -> done
+    end.
 
 -spec manifest(state()) -> #manifest{}.
 manifest(#state{manifest = Manifest}) ->
@@ -482,7 +489,7 @@ tick(
 tick(_Now, State) ->
     {State, []}.
 
--spec await_offset(osiris:offset(), gen_server:from(), state()) ->
+-spec await_offset(rabbitmq_stream_s3:offset(), gen_server:from(), state()) ->
     {state(), [core_effect()]}.
 await_offset(Offset, From, #state{last_persisted_manifest = Committed} = State) ->
     case Committed#manifest.next_offset >= Offset of
@@ -493,7 +500,7 @@ await_offset(Offset, From, #state{last_persisted_manifest = Committed} = State) 
     end.
 
 -doc "The `await_offset` callers waiting on this core, oldest first.".
--spec waiters(state()) -> [{osiris:offset(), gen_server:from()}].
+-spec waiters(state()) -> [{rabbitmq_stream_s3:offset(), gen_server:from()}].
 waiters(#state{waiters = Waiters}) ->
     lists:reverse(Waiters).
 
@@ -529,26 +536,9 @@ group_upload_complete(
     %% The pending rebalance info is encoded in the effect that was emitted.
     %% We reconstruct the edit from the current manifest state: the leading
     %% entries of the kind being factored are the ones to replace.
-    {Kind, Pos, Len} = pending_rebalance(Manifest0, Cfg#cfg.rebalance_threshold),
-    %% Build the group entry. First offset and timestamps come from the
-    %% first entry being factored out.
-    <<FirstOffset:64/unsigned, FirstTs:64/signed, _:64/signed, _:8, _:40, _:32, _/binary>> =
-        binary:part(Manifest0#manifest.entries, Pos, ?ENTRY_B),
-    %% Last timestamp comes from the last entry being factored out.
-    <<_:64, _:64/signed, LastTs:64/signed, _:8, _:40, _:32, _/binary>> =
-        binary:part(Manifest0#manifest.entries, Pos + Len - ?ENTRY_B, ?ENTRY_B),
-    GroupKind = Kind + 1,
-    GroupEntry = ?ENTRY(FirstOffset, FirstTs, LastTs, GroupKind, 0, Uid),
-    Edit = #edit{
-        first_offset = Manifest0#manifest.first_offset,
-        first_timestamp = Manifest0#manifest.first_timestamp,
-        first_last_timestamp = Manifest0#manifest.first_last_timestamp,
-        next_offset = undefined,
-        size = 0,
-        entries = GroupEntry,
-        pos = Pos,
-        len = Len
-    },
+    Edit = rabbitmq_stream_s3_manifest:rebalance_edit(
+        Manifest0, Cfg#cfg.rebalance_threshold, Uid
+    ),
     Manifest = rabbitmq_stream_s3_manifest:apply_edit(Edit, Manifest0),
     State1 = State0#state{
         manifest = Manifest,
@@ -576,9 +566,9 @@ group_upload_failed(Reason, #state{cfg = Cfg, manifest = Manifest} = State) ->
     case is_retriable(Reason) of
         true ->
             %% Re-emit the upload_group effect with the same parameters.
-            {Kind, Pos, Len} = pending_rebalance(Manifest, Cfg#cfg.rebalance_threshold),
-            Entries = binary:part(Manifest#manifest.entries, Pos, Len),
-            GroupKind = Kind + 1,
+            {GroupKind, Entries, Pos, Len} = rabbitmq_stream_s3_manifest:rebalance_candidate(
+                Manifest, Cfg#cfg.rebalance_threshold
+            ),
             {State, [{upload_group, Cfg#cfg.stream, GroupKind, Entries, Pos, Len}]};
         false ->
             %% Abandon. Clear rebalance_in_flight so persist can proceed.
@@ -712,41 +702,27 @@ apply_fragment(
         size := Size,
         epochs := FragmentEpochs
     } = Meta,
-    Entry = ?ENTRY(FirstOffset, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid),
-    Edit = #edit{
-        first_offset = Manifest0#manifest.first_offset,
-        first_timestamp = Manifest0#manifest.first_timestamp,
-        first_last_timestamp = Manifest0#manifest.first_last_timestamp,
-        next_offset = NextOffset,
-        epochs = rabbitmq_stream_s3_manifest:append_epochs(
-            Manifest0#manifest.epochs, FragmentEpochs
-        ),
+    Entry = #entry{
+        offset = FirstOffset,
+        first_timestamp = FirstTs,
+        last_timestamp = LastTs,
         size = Size,
-        entries = Entry,
-        pos = byte_size(Manifest0#manifest.entries),
-        len = 0
+        uid = Uid
     },
-    Edit1 =
-        case Manifest0#manifest.entries of
-            <<>> ->
-                %% Empty manifest (fresh stream or fully retained). The first
-                %% fragment sets the manifest's position metadata.
-                Edit#edit{
-                    first_offset = FirstOffset,
-                    first_timestamp = FirstTs,
-                    first_last_timestamp = LastTs
-                };
-            _ ->
-                %% Belt-and-suspenders guard for the invariant that protects
-                %% next_offset from advancing past a non-durable range.
-                assert_contiguous(Manifest0#manifest.next_offset, FirstOffset),
-                Edit
+    %% Belt-and-suspenders guard for the invariant that protects next_offset
+    %% from advancing past a non-durable range. An empty manifest (a fresh
+    %% stream or a fully retained one) takes its position from the fragment.
+    ok =
+        case rabbitmq_stream_s3_manifest:is_empty(Manifest0) of
+            true -> ok;
+            false -> assert_contiguous(Manifest0#manifest.next_offset, FirstOffset)
         end,
-    Manifest = rabbitmq_stream_s3_manifest:apply_edit(Edit1, Manifest0),
+    Edit = rabbitmq_stream_s3_manifest:append_edit(Manifest0, Entry, NextOffset, FragmentEpochs),
+    Manifest = rabbitmq_stream_s3_manifest:apply_edit(Edit, Manifest0),
     State#state{
         manifest = Manifest,
         since_persist = N + 1,
-        edits_since_persist = [Edit1 | Edits]
+        edits_since_persist = [Edit | Edits]
     }.
 
 %% Arm the persist timer when edits are pending (since_persist > 0) but no
@@ -824,65 +800,14 @@ maybe_start_rebalance(#state{retention_in_flight = true} = State) ->
     %% retention completes (retention_complete) and on the next drain.
     {State, []};
 maybe_start_rebalance(#state{cfg = Cfg, manifest = Manifest} = State) ->
-    case needs_rebalance(Manifest#manifest.entries, Cfg#cfg.rebalance_threshold) of
+    case rabbitmq_stream_s3_manifest:rebalance_candidate(Manifest, Cfg#cfg.rebalance_threshold) of
         false ->
             {State, []};
-        {Kind, Pos, Len} ->
+        {GroupKind, Entries, Pos, Len} ->
             %% Factor out the entries into a group of the next-higher kind.
-            Entries = binary:part(Manifest#manifest.entries, Pos, Len),
-            GroupKind = Kind + 1,
             Effect = {upload_group, Cfg#cfg.stream, GroupKind, Entries, Pos, Len},
             {State#state{rebalance_in_flight = true}, [Effect]}
     end.
-
-%% Determine if the root has >= threshold entries of the same kind at any
-%% position. Scans from the beginning, counting contiguous runs of each kind.
-%% Returns {Kind, Pos, Len} where Pos is byte offset and Len is byte length
-%% of the entries to factor out, or false.
--spec needs_rebalance(binary(), non_neg_integer()) ->
-    {rabbitmq_stream_s3:kind(), non_neg_integer(), non_neg_integer()} | false.
-needs_rebalance(Entries, Threshold) ->
-    count_leading_kind(Entries, 0, Threshold).
-
-count_leading_kind(<<>>, _Pos, _Threshold) ->
-    false;
-count_leading_kind(Entries, Pos, Threshold) ->
-    <<_:64, _:64/signed, _:64/signed, Kind:8, _:40, _:32, _/binary>> =
-        binary:part(Entries, Pos, ?ENTRY_B),
-    Count = count_kind(Entries, Pos, Kind, 0),
-    case Count >= Threshold of
-        true ->
-            {Kind, Pos, Threshold * ?ENTRY_B};
-        false ->
-            %% Skip past this run and check the next kind.
-            NextPos = Pos + Count * ?ENTRY_B,
-            case NextPos >= byte_size(Entries) of
-                true -> false;
-                false -> count_leading_kind(Entries, NextPos, Threshold)
-            end
-    end.
-
-count_kind(Entries, Pos, Kind, Count) ->
-    case Pos + ?ENTRY_B =< byte_size(Entries) of
-        false ->
-            Count;
-        true ->
-            <<_:64, _:64/signed, _:64/signed, K:8, _:40, _:32, _/binary>> =
-                binary:part(Entries, Pos, ?ENTRY_B),
-            case K of
-                Kind -> count_kind(Entries, Pos + ?ENTRY_B, Kind, Count + 1);
-                _ -> Count
-            end
-    end.
-
-%% Find the pending rebalance position in the manifest. This is called from
-%% group_upload_complete to reconstruct what was being rebalanced.
--spec pending_rebalance(#manifest{}, non_neg_integer()) ->
-    {rabbitmq_stream_s3:kind(), non_neg_integer(), non_neg_integer()}.
-pending_rebalance(#manifest{entries = Entries}, Threshold) ->
-    %% The rebalance that was in flight must still be detectable.
-    {Kind, Pos, Len} = needs_rebalance(Entries, Threshold),
-    {Kind, Pos, Len}.
 
 -spec notify_waiters(state()) -> {state(), [core_effect()]}.
 notify_waiters(#state{last_persisted_manifest = Committed, waiters = Waiters} = State) ->
@@ -911,7 +836,7 @@ get_meta_from_queue(Ref, [_ | Rest]) -> get_meta_from_queue(Ref, Rest).
 %% range that was never made durable in S3, producing a silent, permanent
 %% hole in the stream (issue #206). Fail loudly instead: on restart the
 %% reader re-resolves the durable manifest rather than recording the gap.
--spec assert_contiguous(osiris:offset(), osiris:offset()) -> ok.
+-spec assert_contiguous(rabbitmq_stream_s3:offset(), rabbitmq_stream_s3:offset()) -> ok.
 assert_contiguous(NextOffset, NextOffset) ->
     ok;
 assert_contiguous(NextOffset, FragmentFirstOffset) ->

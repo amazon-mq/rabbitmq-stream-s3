@@ -10,6 +10,8 @@
 -include_lib("stdlib/include/assert.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 all() ->
     [
         match_when_leader_holds_last_chunk,

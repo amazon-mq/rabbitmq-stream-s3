@@ -59,6 +59,10 @@ anchor absent and reap it.
 -include("include/logging.hrl").
 -include_lib("kernel/include/logger.hrl").
 
+-import_record(rabbitmq_stream_s3, [manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_history, [manifest_history]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
+
 -export([run/0, run/1, run_stream/2, run_stream/3, sweep_stream/2]).
 
 -type mode() :: dry_run | delete.
@@ -71,7 +75,7 @@ anchor absent and reap it.
 %% anchor_absent/1) hand these to pure decision functions, so every guard is a
 %% total function of read results, testable without a live db or replica cache.
 -type consistent_result() :: {ok, rabbitmq_stream_s3_db:entry()} | {error, term()}.
--type cache_result() :: {#manifest{}, osiris:epoch() | undefined} | undefined.
+-type cache_result() :: {#manifest{}, rabbitmq_stream_s3:epoch() | undefined} | undefined.
 
 -export_type([mode/0, config/0, finding/0]).
 
@@ -265,7 +269,7 @@ still_dangling_decision(#{stream_id := StreamId}, {error, Reason}, _CacheResult)
     ),
     false.
 
--spec cache_epoch(cache_result()) -> osiris:epoch() | undefined.
+-spec cache_epoch(cache_result()) -> rabbitmq_stream_s3:epoch() | undefined.
 cache_epoch({#manifest{}, Epoch}) ->
     Epoch;
 cache_epoch(undefined) ->
@@ -387,12 +391,17 @@ stream_lookup_decision(StreamId, {error, Reason}, _CacheResult, _Config, _AllowE
     ),
     skip.
 
--spec stream_lookup_from_cache(stream_id(), osiris:epoch(), cache_result(), boolean()) ->
+-spec stream_lookup_from_cache(stream_id(), rabbitmq_stream_s3:epoch(), cache_result(), boolean()) ->
     {ok, map()} | skip.
-stream_lookup_from_cache(_StreamId, _CommittedEpoch, {#manifest{entries = <<>>}, _}, false) ->
-    %% Cross-stream sweep: empty manifest, nothing in the remote tier to compare
-    %% against (matches the prior get_range/1 `empty` skip).
-    skip;
+stream_lookup_from_cache(StreamId, CommittedEpoch, {#manifest{} = Manifest, _} = Cached, false) ->
+    case rabbitmq_stream_s3_manifest:is_empty(Manifest) of
+        true ->
+            %% Cross-stream sweep: empty manifest, nothing in the remote tier
+            %% to compare against (matches the prior get_range/1 `empty` skip).
+            skip;
+        false ->
+            stream_lookup_from_cache(StreamId, CommittedEpoch, Cached, true)
+    end;
 stream_lookup_from_cache(
     StreamId, CommittedEpoch, {#manifest{first_offset = FirstOffset} = Manifest, CommittedEpoch}, _
 ) ->
@@ -412,7 +421,9 @@ stream_lookup_from_cache(_StreamId, _CommittedEpoch, undefined, _AllowEmpty) ->
 %% the offset/epoch heuristics, it records the leading group's object key (the
 %% one group below first_offset that may still be referenced) and a skip-groups
 %% flag for the conservative multi-level case. See leading_group_info/2.
--spec lookup_entry(stream_id(), osiris:epoch(), osiris:offset(), #manifest{}) -> map().
+-spec lookup_entry(
+    stream_id(), rabbitmq_stream_s3:epoch(), rabbitmq_stream_s3:offset(), #manifest{}
+) -> map().
 lookup_entry(StreamId, Epoch, FirstOffset, Manifest) ->
     {ReferencedGroupKey, SkipGroups} = leading_group_info(StreamId, Manifest),
     #{
@@ -426,7 +437,7 @@ lookup_entry(StreamId, Epoch, FirstOffset, Manifest) ->
 %% When old roots are kept, the bound GC deletes no group at or above, from the
 %% manifest's history; see rabbitmq_stream_s3_history. The roots themselves are
 %% left to the writer's root reaper.
--spec history_bound(#manifest{}) -> osiris:offset() | undefined.
+-spec history_bound(#manifest{}) -> rabbitmq_stream_s3:offset() | undefined.
 history_bound(#manifest{history = #manifest_history{} = History}) ->
     rabbitmq_stream_s3_history:bound(History);
 history_bound(#manifest{}) ->
@@ -447,19 +458,18 @@ history_bound(#manifest{}) ->
 %% kilo-group needs ~1024 groups (~1M fragments).
 -spec leading_group_info(stream_id(), #manifest{}) ->
     {rabbitmq_stream_s3:key() | none, boolean()}.
-leading_group_info(_StreamId, #manifest{entries = <<>>}) ->
-    {none, false};
 leading_group_info(StreamId, #manifest{entries = Entries}) ->
-    ?ENTRY(Offset, _FirstTs, _LastTs, Kind, _Size, Uid, _Rest) = Entries,
-    case Kind of
-        ?MANIFEST_KIND_FRAGMENT ->
+    case rabbitmq_stream_s3_manifest:first_entry(Entries) of
+        undefined ->
             {none, false};
-        ?MANIFEST_KIND_GROUP ->
+        #entry{kind = fragment} ->
+            {none, false};
+        #entry{kind = group} = Entry ->
             Key = rabbitmq_stream_s3:group_key(
-                StreamId, #group_ref{offset = Offset, kind = Kind, uid = Uid}
+                StreamId, rabbitmq_stream_s3_manifest:entry_ref(Entry)
             ),
             {Key, false};
-        _ ->
+        #entry{} ->
             %% Kilo-/mega-group: nested referenced leading groups cannot be
             %% cheaply identified. Conservatively skip group deletion.
             {none, true}
@@ -635,9 +645,9 @@ classify_group(StreamId, Key, _Info) ->
 %% Group keys:   rabbitmq/stream/<StreamId>/metadata/<offset>.<uid>.<kind>
 %% Manifest keys: rabbitmq/stream/<StreamId>/metadata/root.<revision>.<epoch>.<uid>.manifest
 -spec parse_key(rabbitmq_stream_s3:key()) ->
-    {data, stream_id(), osiris:offset()}
-    | {group, stream_id(), osiris:offset()}
-    | {manifest, stream_id(), osiris:epoch()}
+    {data, stream_id(), rabbitmq_stream_s3:offset()}
+    | {group, stream_id(), rabbitmq_stream_s3:offset()}
+    | {manifest, stream_id(), rabbitmq_stream_s3:epoch()}
     | unknown.
 parse_key(Key) ->
     case rabbitmq_stream_s3:split_key(Key) of
@@ -730,10 +740,14 @@ parse_key_manifest_test() ->
 
 %% Helpers for the classify/leading-group tests.
 group_entry(Offset, Kind, Uid) ->
-    ?ENTRY(Offset, 0, 0, Kind, 0, Uid).
+    rabbitmq_stream_s3_manifest:entries([
+        #entry{offset = Offset, first_timestamp = 0, last_timestamp = 0, kind = Kind, uid = Uid}
+    ]).
 
 fragment_entry(Offset, Uid) ->
-    ?ENTRY(Offset, 0, 0, ?MANIFEST_KIND_FRAGMENT, 0, Uid).
+    rabbitmq_stream_s3_manifest:entries([
+        #entry{offset = Offset, first_timestamp = 0, last_timestamp = 0, uid = Uid}
+    ]).
 
 %% A fragment below first_offset is always dead and deletable (unchanged
 %% behaviour).
@@ -748,7 +762,7 @@ classify_referenced_leading_group_skipped_test() ->
     StreamId = <<"s">>,
     Uid = 16#aabbccdd,
     LeadingKey = rabbitmq_stream_s3:group_key(
-        StreamId, #group_ref{offset = 50, kind = ?MANIFEST_KIND_GROUP, uid = Uid}
+        StreamId, #group_ref{offset = 50, kind = group, uid = Uid}
     ),
     Lookup = #{
         StreamId => #{
@@ -765,7 +779,7 @@ classify_referenced_leading_group_skipped_test() ->
 classify_other_below_floor_group_deletes_test() ->
     StreamId = <<"s">>,
     LeadingKey = rabbitmq_stream_s3:group_key(
-        StreamId, #group_ref{offset = 50, kind = ?MANIFEST_KIND_GROUP, uid = 16#aabbccdd}
+        StreamId, #group_ref{offset = 50, kind = group, uid = 16#aabbccdd}
     ),
     Lookup = #{
         StreamId => #{
@@ -797,7 +811,7 @@ classify_skip_groups_mode_skips_all_groups_test() ->
 
 %% leading_group_info: empty manifest and a leading fragment protect nothing.
 leading_group_info_none_test() ->
-    ?assertEqual({none, false}, leading_group_info(<<"s">>, #manifest{entries = <<>>})),
+    ?assertEqual({none, false}, leading_group_info(<<"s">>, #manifest{})),
     Frag = fragment_entry(0, 1),
     ?assertEqual(
         {none, false}, leading_group_info(<<"s">>, #manifest{entries = Frag})
@@ -806,15 +820,15 @@ leading_group_info_none_test() ->
 %% leading_group_info: a leading level-1 group is protected by key.
 leading_group_info_group_test() ->
     StreamId = <<"s">>,
-    Entries = group_entry(50, ?MANIFEST_KIND_GROUP, 16#aabbccdd),
+    Entries = group_entry(50, group, 16#aabbccdd),
     Expected = rabbitmq_stream_s3:group_key(
-        StreamId, #group_ref{offset = 50, kind = ?MANIFEST_KIND_GROUP, uid = 16#aabbccdd}
+        StreamId, #group_ref{offset = 50, kind = group, uid = 16#aabbccdd}
     ),
     ?assertEqual({Expected, false}, leading_group_info(StreamId, #manifest{entries = Entries})).
 
 %% leading_group_info: a leading kilo-group triggers conservative skip.
 leading_group_info_kilo_group_skips_test() ->
-    Entries = group_entry(50, ?MANIFEST_KIND_KILO_GROUP, 16#aabbccdd),
+    Entries = group_entry(50, kilo_group, 16#aabbccdd),
     ?assertEqual({none, true}, leading_group_info(<<"s">>, #manifest{entries = Entries})).
 
 parse_key_manifest_epoch_zero_test() ->
@@ -839,7 +853,7 @@ parse_key_roundtrip_manifest_test() ->
 
 parse_key_roundtrip_group_test() ->
     StreamId = <<"__vhost_stream_123">>,
-    Ref = #group_ref{offset = 999, kind = ?MANIFEST_KIND_GROUP, uid = 16#11223344},
+    Ref = #group_ref{offset = 999, kind = group, uid = 16#11223344},
     Key = rabbitmq_stream_s3:group_key(StreamId, Ref),
     ?assertEqual({group, StreamId, 999}, parse_key(Key)).
 
@@ -948,13 +962,15 @@ still_dangling_respects_live_first_offset_test() ->
 %% With a history, a group is re-validated against the live history bound, not
 %% the floor and the leading group.
 still_dangling_respects_live_history_bound_test() ->
-    History = #manifest_history{first = 500, oldest = #manifest_ref{epoch = 2, uid = 1}},
+    History = #manifest_history{
+        first = 500, oldest = #manifest_ref{epoch = 2, uid = 1}, oldest_first = 500
+    },
     Cache = {#manifest{first_offset = 800, next_offset = 800, history = History}, 2},
     Group = fun(Offset) ->
         #{
             stream_id => <<"s">>,
             key => rabbitmq_stream_s3:group_key(<<"s">>, #group_ref{
-                offset = Offset, kind = ?MANIFEST_KIND_GROUP, uid = 42
+                offset = Offset, kind = group, uid = 42
             }),
             reason => below_first_offset
         }
@@ -993,12 +1009,12 @@ still_dangling_group_respects_live_leading_group_test() ->
         #manifest{
             first_offset = 870,
             next_offset = 2000,
-            entries = group_entry(850, ?MANIFEST_KIND_GROUP, LeadingUid)
+            entries = group_entry(850, group, LeadingUid)
         },
         2
     },
     LiveLeadingKey = rabbitmq_stream_s3:group_key(
-        StreamId, #group_ref{offset = 850, kind = ?MANIFEST_KIND_GROUP, uid = LeadingUid}
+        StreamId, #group_ref{offset = 850, kind = group, uid = LeadingUid}
     ),
     Finding = fun(Key) ->
         #{stream_id => StreamId, key => Key, reason => below_first_offset}

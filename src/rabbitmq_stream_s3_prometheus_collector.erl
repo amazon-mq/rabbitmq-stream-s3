@@ -55,7 +55,11 @@ register() ->
 
 deregister() ->
     prometheus_registry:deregister_collector(?MODULE),
-    catch prometheus_registry:deregister_collector(?REGISTRY_PER_OBJECT, ?MODULE),
+    try
+        prometheus_registry:deregister_collector(?REGISTRY_PER_OBJECT, ?MODULE)
+    catch
+        _:_ -> ok
+    end,
     ok.
 
 deregister_cleanup(_) ->

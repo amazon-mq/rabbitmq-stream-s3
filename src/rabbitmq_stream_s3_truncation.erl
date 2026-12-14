@@ -19,13 +19,18 @@ returned objects after it has committed the new manifest.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [entry, manifest]).
+
 -export([truncate/3]).
 
 -export_type([io/0, result/0]).
 
 -type io() :: #{
     %% The entries of a group object.
-    get_group := fun((#group_ref{}) -> {ok, rabbitmq_stream_s3:entries()} | {error, term()}),
+    get_group := fun(
+        (#group_ref{}) -> {ok, rabbitmq_stream_s3_manifest:entries()} | {error, term()}
+    ),
     %% The index records at the end of a fragment object.
     read_index := fun((#fragment_ref{}) -> {ok, binary()} | {error, term()}),
     %% Write a new fragment object from the first `Length' bytes of a fragment
@@ -36,7 +41,7 @@ returned objects after it has committed the new manifest.
     ),
     %% Write a new group object of this kind holding these entries.
     write_group := fun(
-        (rabbitmq_stream_s3:kind(), rabbitmq_stream_s3:entries()) ->
+        (rabbitmq_stream_s3:group_kind(), rabbitmq_stream_s3_manifest:entries()) ->
             {ok, rabbitmq_stream_s3:uid()} | {error, term()}
     )
 }.
@@ -51,15 +56,15 @@ returned objects after it has committed the new manifest.
 }.
 
 -record(cut, {
-    entries :: rabbitmq_stream_s3:entries(),
-    next_offset :: osiris:offset(),
+    entries :: [#entry{}],
+    next_offset :: rabbitmq_stream_s3:offset(),
     last_timestamp :: osiris:timestamp(),
     removed_bytes = 0 :: non_neg_integer(),
     deletions = [] :: [#fragment_ref{} | #group_ref{}],
     created = [] :: [#fragment_ref{} | #group_ref{}],
     %% The first offset and the new last timestamp of the fragment that was
     %% replaced by its prefix, if any.
-    replaced = none :: none | {osiris:offset(), osiris:timestamp()}
+    replaced = none :: none | {rabbitmq_stream_s3:offset(), osiris:timestamp()}
 }).
 
 -doc """
@@ -71,7 +76,7 @@ epoch history ends at `ChunkId`.
 Fails if an object cannot be read or written. The failure lists the objects
 written before it, which no manifest references, for the caller to delete.
 """.
--spec truncate(#manifest{}, osiris:offset(), io()) ->
+-spec truncate(#manifest{}, rabbitmq_stream_s3:offset(), io()) ->
     {ok, result()} | {error, term(), [#fragment_ref{} | #group_ref{}]}.
 truncate(
     #manifest{
@@ -107,7 +112,7 @@ truncate(
                 first_last_timestamp = FirstLastTs,
                 total_size = TotalSize - Removed,
                 epochs = NewEpochs,
-                entries = NewEntries
+                entries = rabbitmq_stream_s3_manifest:entries(NewEntries)
             },
             ok = rabbitmq_stream_s3_manifest:assert_well_formed(New),
             {ok, #{manifest => New, deletions => Deletions, created => Created}}
@@ -131,38 +136,34 @@ cut_epochs([], ChunkId) ->
 %% array's last entry: the next entry's offset at the parent level, or the
 %% manifest's next offset.
 cut(Entries, ChunkId, Upper, Io) ->
-    NumEntries = byte_size(Entries) div ?ENTRY_B,
     %% The entry that holds the chunk is the last one starting at or below it.
-    Idx =
-        rabbitmq_stream_s3_array:partition_point(
-            fun(?ENTRY(O, _, _, _, _, _, _)) -> O =< ChunkId end, ?ENTRY_B, Entries
-        ) - 1,
-    Kept = binary:part(Entries, 0, Idx * ?ENTRY_B),
-    Entry = binary:part(Entries, Idx * ?ENTRY_B, ?ENTRY_B),
-    Dropped = binary:part(Entries, (Idx + 1) * ?ENTRY_B, (NumEntries - Idx - 1) * ?ENTRY_B),
+    {Upto, Dropped} = lists:splitwith(
+        fun(#entry{offset = O}) -> O =< ChunkId end,
+        rabbitmq_stream_s3_manifest:entry_list(Entries)
+    ),
+    {Kept, [Entry]} = lists:split(length(Upto) - 1, Upto),
     EntryUpper =
         case Dropped of
-            <<>> -> Upper;
-            ?ENTRY(NextOffset, _, _, _, _, _, _) -> NextOffset
+            [] -> Upper;
+            [#entry{offset = NextOffset} | _] -> NextOffset
         end,
     {DroppedRefs, DroppedBytes} = dropped(Dropped, Io),
     #cut{entries = NewEntry, removed_bytes = Removed, deletions = Deletions} =
         Cut = cut_entry(Entry, ChunkId, EntryUpper, Io),
     Cut#cut{
-        entries = <<Kept/binary, NewEntry/binary>>,
+        entries = Kept ++ NewEntry,
         removed_bytes = Removed + DroppedBytes,
         deletions = Deletions ++ DroppedRefs
     }.
 
-cut_entry(
-    ?ENTRY(Offset, FirstTs, LastTs, ?MANIFEST_KIND_FRAGMENT, Size, Uid) = Entry, ChunkId, Upper, Io
-) ->
-    Ref = #fragment_ref{offset = Offset, uid = Uid, size = Size},
+cut_entry(#entry{kind = fragment, last_timestamp = LastTs} = Entry, ChunkId, Upper, Io) ->
+    #fragment_ref{offset = Offset, size = Size} =
+        Ref = rabbitmq_stream_s3_manifest:entry_ref(Entry),
     Index = io(read_index, [Ref], Io),
     case split_index(Index, ChunkId, <<>>) of
         last ->
             %% The cut is on the fragment's boundary.
-            #cut{entries = Entry, next_offset = Upper, last_timestamp = LastTs};
+            #cut{entries = [Entry], next_offset = Upper, last_timestamp = LastTs};
         {Keep, KeptLastTs, NextOffset, NextPos} ->
             %% Index positions are relative to the end of the object's header,
             %% so the first cut chunk starts `NextPos' bytes into the data.
@@ -170,9 +171,7 @@ cut_entry(
             NewSize = NextPos,
             NewRef = #fragment_ref{offset = Offset, uid = NewUid, size = NewSize},
             #cut{
-                entries = ?ENTRY(
-                    Offset, FirstTs, KeptLastTs, ?MANIFEST_KIND_FRAGMENT, NewSize, NewUid
-                ),
+                entries = [Entry#entry{last_timestamp = KeptLastTs, size = NewSize, uid = NewUid}],
                 next_offset = NextOffset,
                 last_timestamp = KeptLastTs,
                 removed_bytes = Size - NewSize,
@@ -181,26 +180,27 @@ cut_entry(
                 replaced = {Offset, KeptLastTs}
             }
     end;
-cut_entry(?ENTRY(Offset, FirstTs, LastTs, Kind, 0, Uid) = Entry, ChunkId, Upper, Io) ->
-    GroupRef = #group_ref{offset = Offset, kind = Kind, uid = Uid},
+cut_entry(#entry{last_timestamp = LastTs} = Entry, ChunkId, Upper, Io) ->
+    #group_ref{kind = Kind} = GroupRef = rabbitmq_stream_s3_manifest:entry_ref(Entry),
     Children = io(get_group, [GroupRef], Io),
+    ChildList = rabbitmq_stream_s3_manifest:entry_list(Children),
     case cut(Children, ChunkId, Upper, Io) of
-        #cut{entries = Children} = Cut ->
+        #cut{entries = ChildList} = Cut ->
             %% The cut is on the group's boundary.
-            Cut#cut{entries = Entry, last_timestamp = LastTs};
+            Cut#cut{entries = [Entry], last_timestamp = LastTs};
         #cut{entries = NewChildren, last_timestamp = NewLastTs, deletions = D, created = C} = Cut ->
             %% Every object this cut wrote so far is below this group.
             NewUid =
                 try
-                    io(write_group, [Kind, NewChildren], Io)
+                    io(write_group, [Kind, rabbitmq_stream_s3_manifest:entries(NewChildren)], Io)
                 catch
                     throw:{truncation_failed, Reason} ->
                         throw({truncation_failed, Reason, C})
                 end,
             Cut#cut{
-                entries = ?ENTRY(Offset, FirstTs, NewLastTs, Kind, 0, NewUid),
+                entries = [Entry#entry{last_timestamp = NewLastTs, uid = NewUid}],
                 deletions = [GroupRef | D],
-                created = [#group_ref{offset = Offset, kind = Kind, uid = NewUid} | C]
+                created = [GroupRef#group_ref{uid = NewUid} | C]
             }
     end.
 
@@ -225,17 +225,20 @@ split_index(Rest, ChunkId, _Acc) ->
 
 %% Every object under dropped entries, and the bytes of their fragments.
 dropped(Entries, Io) ->
-    rabbitmq_stream_s3_array:fold(
-        fun
-            (?ENTRY(O, _, _, ?MANIFEST_KIND_FRAGMENT, Size, Uid), {Refs, Bytes}) ->
-                {[#fragment_ref{offset = O, uid = Uid, size = Size} | Refs], Bytes + Size};
-            (?ENTRY(O, _, _, Kind, _, Uid), {Refs, Bytes}) ->
-                GroupRef = #group_ref{offset = O, kind = Kind, uid = Uid},
-                {ChildRefs, ChildBytes} = dropped(io(get_group, [GroupRef], Io), Io),
-                {[GroupRef | ChildRefs] ++ Refs, Bytes + ChildBytes}
+    lists:foldl(
+        fun(Entry, {Refs, Bytes}) ->
+            case rabbitmq_stream_s3_manifest:entry_ref(Entry) of
+                #fragment_ref{size = Size} = Ref ->
+                    {[Ref | Refs], Bytes + Size};
+                #group_ref{} = GroupRef ->
+                    Children = rabbitmq_stream_s3_manifest:entry_list(
+                        io(get_group, [GroupRef], Io)
+                    ),
+                    {ChildRefs, ChildBytes} = dropped(Children, Io),
+                    {[GroupRef | ChildRefs] ++ Refs, Bytes + ChildBytes}
+            end
         end,
         {[], 0},
-        ?ENTRY_B,
         Entries
     ).
 

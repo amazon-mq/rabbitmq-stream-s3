@@ -9,6 +9,9 @@
 -include_lib("stdlib/include/assert.hrl").
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -import(rabbitmq_stream_s3_test_helpers, [build_manifest/1]).
 
 all() ->

@@ -24,6 +24,9 @@ listing, and starts over when it changed.
 
 -include("include/rabbitmq_stream_s3.hrl").
 
+-import_record(rabbitmq_stream_s3, [fragment_ref, manifest_ref, group_ref]).
+-import_record(rabbitmq_stream_s3_manifest, [manifest]).
+
 -export([verify/2, verify_for/1]).
 
 -define(ATTEMPTS, 3).
@@ -82,7 +85,7 @@ read_root(StreamId, Ref) ->
 %% are missing. A group that cannot be read for another reason fails the check,
 %% because its children cannot be checked.
 referenced(StreamId, #manifest{first_offset = First} = Manifest) ->
-    GetGroup = rabbitmq_stream_s3_manifest:get_group_fun(StreamId),
+    GetGroup = rabbitmq_stream_s3_group_store:get_group_fun(StreamId),
     Missing = ets:new(missing_groups, [set, private]),
     Get = fun(GroupRef) ->
         case GetGroup(GroupRef) of
