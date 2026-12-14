@@ -42,13 +42,16 @@ The two sets are distinguished in seshat output by the presence of the
 register() ->
     %% Default registry: emits aggregates only.
     ok = prometheus_registry:register_collector(?MODULE),
-    %% Per-object registry (created by rabbitmq_prometheus's dispatcher):
-    %% emits per-stream metrics with full labels in addition to the
-    %% aggregates. Wrapped in `catch` because the registry may not exist
-    %% in environments without the rabbitmq_prometheus plugin (e.g. some
-    %% test setups). prometheus:register_collectors is idempotent.
-    catch prometheus_registry:register_collector(?REGISTRY_PER_OBJECT, ?MODULE),
-    ok.
+    %% Per-object registry: emits per-stream metrics with full labels in
+    %% addition to the aggregates. rabbitmq_prometheus creates it when it
+    %% starts, before this plugin, and a build that can disable that endpoint
+    %% does not create it then. Registering a collector creates the registry,
+    %% and rabbitmq_prometheus serves any registry that exists, so only join
+    %% one that is there.
+    case prometheus_registry:exists(?REGISTRY_PER_OBJECT) of
+        true -> ok = prometheus_registry:register_collector(?REGISTRY_PER_OBJECT, ?MODULE);
+        false -> ok
+    end.
 
 deregister() ->
     prometheus_registry:deregister_collector(?MODULE),
@@ -271,6 +274,43 @@ aggregate_per_stream_counter_mixed_test() ->
     ?assertEqual(2, map_size(Out)),
     ?assertEqual(100.0, maps:get(<<"module=\"rabbitmq_stream_s3_governor\"">>, Out)),
     ?assertEqual(12.0, maps:get(<<"module=\"rabbitmq_stream_s3_replica_reader\"">>, Out)).
+
+register_test_() ->
+    {setup,
+        fun() ->
+            %% A fresh prometheus app, so no registry exists that the cases
+            %% did not create.
+            {ok, Apps} = application:ensure_all_started(prometheus),
+            true = lists:member(prometheus, Apps),
+            Apps
+        end,
+        fun(Apps) ->
+            [application:stop(App) || App <- lists:reverse(Apps)]
+        end,
+        fun(_) ->
+            [
+                {"a disabled per-object endpoint stays disabled", fun() ->
+                    ?assertNot(prometheus_registry:exists(?REGISTRY_PER_OBJECT)),
+                    ok = register(),
+                    ?assert(lists:member(?MODULE, prometheus_registry:collectors(default))),
+                    ?assertNot(prometheus_registry:exists(?REGISTRY_PER_OBJECT)),
+                    ok = deregister()
+                end},
+                {"an enabled per-object endpoint gets the collector", fun() ->
+                    ok = prometheus_registry:register_collector(
+                        ?REGISTRY_PER_OBJECT, prometheus_vm_memory_collector
+                    ),
+                    ok = register(),
+                    ?assert(
+                        lists:member(?MODULE, prometheus_registry:collectors(?REGISTRY_PER_OBJECT))
+                    ),
+                    ok = deregister(),
+                    ok = prometheus_registry:deregister_collector(
+                        ?REGISTRY_PER_OBJECT, prometheus_vm_memory_collector
+                    )
+                end}
+            ]
+        end}.
 
 is_per_stream_test() ->
     ?assert(is_per_stream(<<"queue=\"foo\"">>)),

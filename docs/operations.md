@@ -341,6 +341,8 @@ The plugin exposes its metrics via Prometheus through the existing `rabbitmq_pro
 
 The plugin's metrics follow the same convention as core RabbitMQ: aggregate metrics on the default endpoint, per-object metrics on the per-object endpoint. Dashboards built against the default endpoint do not break when the cluster grows to many streams.
 
+The plugin adds its metrics to `/metrics/per-object` only when `rabbitmq_prometheus` serves that endpoint. A build of `rabbitmq_prometheus` that can disable it keeps it disabled, and the per-stream metrics are then not exposed.
+
 ### Metric prefix and labels
 
 All metrics use the `rabbitmq_stream_s3_` prefix. Per-module metrics carry a `module` label identifying the source. Per-stream metrics on `/metrics/per-object` add `vhost=` and `queue=` labels. The aggregate values on `/metrics` carry no per-stream label.

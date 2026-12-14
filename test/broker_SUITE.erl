@@ -65,7 +65,10 @@ init_per_group(Group, Config) ->
             {fragment_target_size, 1},
             {persist_threshold, 1},
             {api_fs_data_dir, DataDir}
-        ]}
+        ]},
+        %% prometheus_metrics scrapes /metrics/per-object, which a
+        %% rabbitmq_prometheus build with this setting disables by default.
+        {rabbitmq_prometheus, [{disable_per_object_endpoint, false}]}
     ]),
     rabbit_ct_helpers:run_setup_steps(
         Config2,
