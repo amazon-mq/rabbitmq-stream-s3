@@ -2,6 +2,7 @@
 .*.sw?
 *.beam
 /.erlang.mk/
+/lock.mk
 /cover/
 /test/ct.cover.spec
 /deps/
